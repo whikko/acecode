@@ -11,6 +11,13 @@ import { DEFAULT_BUSY_SEND_MODE, normalizeBusySendMode } from './inputBarState.j
 import { DEFAULT_CODE_THEME, normalizeCodeTheme } from './codeTheme.js';
 import { DEFAULT_SIDE_CHAT_RETENTION, normalizeSideChatRetention } from './sideChatRetention.js';
 import { DEFAULT_WEATHER_PLACEMENT, normalizeWeatherPlacement } from './weatherPlacement.js';
+import {
+  HOME_ICON_SHAPE_DEFAULT,
+  HOME_ICON_SIZE_DEFAULT,
+  normalizeHomeIconShape,
+  normalizeHomeIconSize,
+  normalizeHomeTitleText,
+} from './homeAppearance.js';
 
 export const APPEARANCE_THEME_VALUES = Object.freeze(['system', 'light', 'dark']);
 // 设置 > 外观 > 子代理头像:花瓣(geometric,默认)/ 像素小人(pixel)。
@@ -37,10 +44,20 @@ export const DEFAULT_APPEARANCE_PREFERENCES = Object.freeze({
   confirmMessageEdit: true,
   // 设置 > 常规 > 对话「任务结束时询问下一步」:回合末尾带问题和按钮的框(lib/nextStepBox.js)。
   nextStepBox: true,
+  // 同组「展示思考过程」:每个回合的思考汇成一个可折叠区域(lib/transcriptProjection.js)。默认关。
+  showThinking: false,
   // 设置 > 常规 > 侧边聊天保留时间:30m / 1d / forever,同样启动后由 GET 补上。
   sideChatRetention: DEFAULT_SIDE_CHAT_RETENTION,
   // 代码块 / 文件预览的明暗:auto 跟随界面,light / dark 是手动切换的结果(lib/codeTheme.js)。
   codeTheme: DEFAULT_CODE_THEME,
+  // 设置 > 外观 > 首页「标题」:空串 = 内置文案(lib/homeAppearance.js)。
+  homeTitleNoWorkspace: '',
+  homeTitleWorkspace: '',
+  // 同组「图标」选了「无」:首页标题上方不画图标。默认关。
+  homeIconHidden: false,
+  // 同组:自定义图标的尺寸(px)和裁切形状(fit / rect / rounded / circle)。
+  homeIconSize: HOME_ICON_SIZE_DEFAULT,
+  homeIconShape: HOME_ICON_SHAPE_DEFAULT,
 });
 
 const FONT_SIZE_SET = new Set(FONT_SIZE_VALUES);
@@ -130,6 +147,11 @@ function inputNextStepBox(value) {
   return (value?.next_step_box ?? value?.nextStepBox) !== false;
 }
 
+// 默认关:只有显式 true 才开。旧 daemon 不返回这个键时保持关,不能照上面的 !== false 写。
+function inputShowThinking(value) {
+  return (value?.show_thinking ?? value?.showThinking) === true;
+}
+
 function inputSideChatRetention(value) {
   return normalizeSideChatRetention(value?.side_chat_retention ?? value?.sideChatRetention);
 }
@@ -141,6 +163,29 @@ function inputCodeTheme(value) {
 
 // 换了主题(明暗设置、配色主题、主题变体任一项)而这次没有指定代码明暗时,
 // 之前手动切换的代码明暗作废,回到跟随主题。
+// 旧 daemon 不返回这两个键时按空串(默认文案);不合规的文字按规则清理,不拖垮整份外观偏好。
+function inputHomeTitleNoWorkspace(value) {
+  return normalizeHomeTitleText(value?.home_title_no_workspace ?? value?.homeTitleNoWorkspace);
+}
+
+function inputHomeTitleWorkspace(value) {
+  return normalizeHomeTitleText(value?.home_title_workspace ?? value?.homeTitleWorkspace);
+}
+
+// 默认关:只有显式 true 才隐藏,旧 daemon 不返回这个键时照常显示图标。
+function inputHomeIconHidden(value) {
+  return (value?.home_icon_hidden ?? value?.homeIconHidden) === true;
+}
+
+// 旧 daemon 不返回这两个键、或值不合规时按默认(48px、不裁切)。
+function inputHomeIconSize(value) {
+  return normalizeHomeIconSize(value?.home_icon_size ?? value?.homeIconSize);
+}
+
+function inputHomeIconShape(value) {
+  return normalizeHomeIconShape(value?.home_icon_shape ?? value?.homeIconShape);
+}
+
 function codeThemeAfterPatch(current, patch) {
   const explicit = patch?.codeTheme ?? patch?.code_theme;
   if (explicit !== undefined) return explicit;
@@ -183,8 +228,14 @@ export function normalizeAppearancePreferences(value, scope = globalThis) {
     busySendMode: inputBusySendMode(value),
     confirmMessageEdit: inputConfirmMessageEdit(value),
     nextStepBox: inputNextStepBox(value),
+    showThinking: inputShowThinking(value),
     sideChatRetention: inputSideChatRetention(value),
     codeTheme: inputCodeTheme(value),
+    homeTitleNoWorkspace: inputHomeTitleNoWorkspace(value),
+    homeTitleWorkspace: inputHomeTitleWorkspace(value),
+    homeIconHidden: inputHomeIconHidden(value),
+    homeIconSize: inputHomeIconSize(value),
+    homeIconShape: inputHomeIconShape(value),
   };
 }
 
@@ -213,8 +264,14 @@ export function parseAppearancePreferences(value, scope = globalThis) {
     busySendMode: inputBusySendMode(value),
     confirmMessageEdit: inputConfirmMessageEdit(value),
     nextStepBox: inputNextStepBox(value),
+    showThinking: inputShowThinking(value),
     sideChatRetention: inputSideChatRetention(value),
     codeTheme: inputCodeTheme(value),
+    homeTitleNoWorkspace: inputHomeTitleNoWorkspace(value),
+    homeTitleWorkspace: inputHomeTitleWorkspace(value),
+    homeIconHidden: inputHomeIconHidden(value),
+    homeIconSize: inputHomeIconSize(value),
+    homeIconShape: inputHomeIconShape(value),
   };
 }
 
@@ -268,10 +325,28 @@ export function mergeAppearancePreferences(current, patch, scope = globalThis) {
     nextStepBox: patch?.nextStepBox
       ?? patch?.next_step_box
       ?? current?.nextStepBox,
+    showThinking: patch?.showThinking
+      ?? patch?.show_thinking
+      ?? current?.showThinking,
     sideChatRetention: patch?.sideChatRetention
       ?? patch?.side_chat_retention
       ?? current?.sideChatRetention,
     codeTheme: codeThemeAfterPatch(current, patch),
+    homeTitleNoWorkspace: patch?.homeTitleNoWorkspace
+      ?? patch?.home_title_no_workspace
+      ?? current?.homeTitleNoWorkspace,
+    homeTitleWorkspace: patch?.homeTitleWorkspace
+      ?? patch?.home_title_workspace
+      ?? current?.homeTitleWorkspace,
+    homeIconHidden: patch?.homeIconHidden
+      ?? patch?.home_icon_hidden
+      ?? current?.homeIconHidden,
+    homeIconSize: patch?.homeIconSize
+      ?? patch?.home_icon_size
+      ?? current?.homeIconSize,
+    homeIconShape: patch?.homeIconShape
+      ?? patch?.home_icon_shape
+      ?? current?.homeIconShape,
   }, scope);
 }
 
@@ -294,8 +369,14 @@ export function appearancePreferencesToApi(value, scope = globalThis) {
     busy_send_mode: normalized.busySendMode,
     confirm_message_edit: normalized.confirmMessageEdit,
     next_step_box: normalized.nextStepBox,
+    show_thinking: normalized.showThinking,
     side_chat_retention: normalized.sideChatRetention,
     code_theme: normalized.codeTheme,
+    home_title_no_workspace: normalized.homeTitleNoWorkspace,
+    home_title_workspace: normalized.homeTitleWorkspace,
+    home_icon_hidden: normalized.homeIconHidden,
+    home_icon_size: normalized.homeIconSize,
+    home_icon_shape: normalized.homeIconShape,
   };
 }
 

@@ -79,6 +79,7 @@ import { ComposerSettings } from './ComposerSettings.jsx';
 import { MemorySettings } from './MemorySettings.jsx';
 import { SubagentAvatarStyleCards } from './SubagentAvatarStyleCards.jsx';
 import { WeatherPlacementSetting } from './WeatherPlacementSetting.jsx';
+import { HomeAppearanceSettings } from './HomeAppearanceSettings.jsx';
 import { clsx, formatCount, relativeTime } from '../lib/format.js';
 import { lookupErrorMessage } from '../lib/errors.js';
 import { buildMcpServerList, countEnabledMcp, applyMcpToggle, mcpConfigErrorMessage } from '../lib/mcpServers.js';
@@ -215,6 +216,8 @@ export function SettingsPage({
   onBusySendModeChange = () => {},
   nextStepBox = true,
   onNextStepBoxChange = () => {},
+  showThinking = false,
+  onShowThinkingChange = () => {},
   confirmMessageEdit = true,
   onConfirmMessageEditChange = () => {},
   sideChatRetention = '30m',
@@ -223,6 +226,15 @@ export function SettingsPage({
   onThemeEffectsChange,
   weatherPlacement = 'home',
   onWeatherPlacementChange = () => {},
+  homeTitleNoWorkspace = '',
+  homeTitleWorkspace = '',
+  onHomeTitlesChange = () => {},
+  homeIconHidden = false,
+  onHomeIconHiddenChange = () => {},
+  homeIconSize,
+  homeIconShape,
+  onHomeIconStyleChange = () => {},
+  homeAppearanceImages = null,
 }) {
   const {
     theme,
@@ -533,6 +545,8 @@ export function SettingsPage({
               onBusySendModeChange={onBusySendModeChange}
               nextStepBox={nextStepBox}
               onNextStepBoxChange={onNextStepBoxChange}
+              showThinking={showThinking}
+              onShowThinkingChange={onShowThinkingChange}
               confirmMessageEdit={confirmMessageEdit}
               onConfirmMessageEditChange={onConfirmMessageEditChange}
               sideChatRetention={sideChatRetention}
@@ -563,6 +577,15 @@ export function SettingsPage({
               onThemeEffectsChange={setThemeEffects}
               weatherPlacement={weatherPlacement}
               onWeatherPlacementChange={onWeatherPlacementChange}
+              homeTitleNoWorkspace={homeTitleNoWorkspace}
+              homeTitleWorkspace={homeTitleWorkspace}
+              onHomeTitlesChange={onHomeTitlesChange}
+              homeIconHidden={homeIconHidden}
+              onHomeIconHiddenChange={onHomeIconHiddenChange}
+              homeIconSize={homeIconSize}
+              homeIconShape={homeIconShape}
+              onHomeIconStyleChange={onHomeIconStyleChange}
+              homeAppearanceImages={homeAppearanceImages}
             />
           )}
           {activeNavKey === 'config' && <SettingsConfigSection skillPathsFocusRequest={skillPathsFocusRequest} />}
@@ -616,6 +639,8 @@ function SectionGeneral({
   onBusySendModeChange,
   nextStepBox,
   onNextStepBoxChange,
+  showThinking,
+  onShowThinkingChange,
   confirmMessageEdit,
   onConfirmMessageEditChange,
   sideChatRetention,
@@ -1246,6 +1271,12 @@ function SectionGeneral({
         </div>
         <Toggle on={nextStepBox} onChange={onNextStepBoxChange} ariaLabel="任务结束时询问下一步" />
       </div>
+      <div className="flex items-center justify-between gap-4 px-3.5 py-2.5 rounded-md bg-surface border border-border mb-2">
+        <div className="min-w-0">
+          <div className="text-[13px] font-normal">展示思考过程</div>
+        </div>
+        <Toggle on={showThinking} onChange={onShowThinkingChange} ariaLabel="展示思考过程" />
+      </div>
       <div
         role="switch"
         aria-checked={inlineVisuals}
@@ -1598,6 +1629,15 @@ function SectionAppearance({
   onThemeEffectsChange = () => {},
   weatherPlacement,
   onWeatherPlacementChange,
+  homeTitleNoWorkspace,
+  homeTitleWorkspace,
+  onHomeTitlesChange,
+  homeIconHidden,
+  onHomeIconHiddenChange,
+  homeIconSize,
+  homeIconShape,
+  onHomeIconStyleChange,
+  homeAppearanceImages,
 }) {
   return (
     <>
@@ -1712,6 +1752,21 @@ function SectionAppearance({
       </div>
       <div className="h-px bg-border my-5" />
       <SubagentAvatarStyleCards avatarStyle={subagentAvatarStyle} onAvatarStyleChange={onSubagentAvatarStyleChange} />
+      {homeAppearanceImages && <>
+      <div className="h-px bg-border my-5" />
+      <h3 className="text-[14px] font-semibold mb-3">首页</h3>
+      <HomeAppearanceSettings
+        titleNoWorkspace={homeTitleNoWorkspace}
+        titleWorkspace={homeTitleWorkspace}
+        onTitlesChange={onHomeTitlesChange}
+        iconHidden={homeIconHidden}
+        onIconHiddenChange={onHomeIconHiddenChange}
+        iconSize={homeIconSize}
+        iconShape={homeIconShape}
+        onIconStyleChange={onHomeIconStyleChange}
+        images={homeAppearanceImages}
+      />
+      </>}
     </>
   );
 }

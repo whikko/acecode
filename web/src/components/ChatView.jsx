@@ -77,6 +77,8 @@ import { requestAnnotationEdit } from '../lib/annotationEdit.js';
 import { runPageAnnotationCommand } from '../lib/pageAnnotations.js';
 import { uploadComposerAttachment } from '../lib/composerAttachmentUpload.js';
 import InteractiveHomeLogo from './InteractiveHomeLogo.jsx';
+import CustomHomeIcon from './CustomHomeIcon.jsx';
+import { customHomeTitle } from '../lib/homeAppearance.js';
 import { MessageEditContext, MessageEditDialog } from './MessageEditor.jsx';
 import { SelectionActionPopover } from './SelectionActionPopover.jsx';
 import { AnchoredMenu } from './AnchoredMenu.jsx';
@@ -716,7 +718,7 @@ const EXPERT_SWITCH_CANONICAL_POLL_ATTEMPTS = 6;
 const EXPERT_SWITCH_CANONICAL_POLL_INTERVAL_MS = 160;
 const FORK_ACTION_KEY = 'fork-session';
 
-export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle = null, sessionRef, sessionId, homeLogoEffectEnabled = true, homeIntentSuggestions = [], onHomeIntentPrompt, homeComposerDrafts = {}, homeComposerAttentionRequest = 0, onHomeComposerDraftLoad, onHomeComposerDraftChange, onHomeComposerDraftAccepted, onHomeComposerDraftPatch, modelProfileRevision = 0, onSessionPromoted, onSessionExpertChanged, onHomeWorkspaceChange, onCommandWorkspaceChange, onConsoleCwdChange, onFindInConversation, onOpenModelSettings, health, autoFocusOnDesktopWindowFocus = false, onPermissionRequest, onQuestionRequest, permissionRequests = [], onPermissionDecision, questionRequest, onQuestionResolve, onPermissionModeChanged, onSubagentTasksChange, recentExpertIds = [], onRememberExpert, onInitialDraftConsumed, showSidePanel = false, responsiveSidebars = null, rightPanelPopupWidth, onRightPanelPopupResize, sidePanelWidth = 280, onSidePanelResize, previewPanelWidth = 640, previewPanelAutoFit = false, onPreviewPanelResize, onPreviewPanelVisibleChange, onPreviewListReservedChange, onRegisterPreviewLeaveGuard, onRegisterRightPanelOpener, onExpandRightPanel, sidePanelCollapsed = false, sidePanelListCollapsed = false, onToggleSidePanel, onRevealPreviewPanel, onToggleSidePanelList, onRevealSidePanelList, sidePanelMaximized = false, onToggleSidePanelMaximized, previewPresenting = false, onTogglePreviewPresentation, showAceCodeAvatar = false, showSessionTime = true, messageAutoCollapse = true, followUpPrompts = true, busySendMode = 'steer', confirmMessageEdit = true, nextStepBox = true, onConfirmMessageEditChange, sideChatRetention = '30m', summaryPanelWidth, onSummaryPanelResize, onEditWorkspace, summaryPanelOpen = false, onToggleSummaryPanel, nativeSurfacesVisible = true, panelWindow = null }) {
+export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle = null, sessionRef, sessionId, homeLogoEffectEnabled = true, homeTitleNoWorkspace = '', homeTitleWorkspace = '', homeIconUrl = '', homeIconHidden = false, homeIconSize, homeIconShape, homeIntentSuggestions = [], onHomeIntentPrompt, homeComposerDrafts = {}, homeComposerAttentionRequest = 0, onHomeComposerDraftLoad, onHomeComposerDraftChange, onHomeComposerDraftAccepted, onHomeComposerDraftPatch, modelProfileRevision = 0, onSessionPromoted, onSessionExpertChanged, onHomeWorkspaceChange, onCommandWorkspaceChange, onConsoleCwdChange, onFindInConversation, onOpenModelSettings, health, autoFocusOnDesktopWindowFocus = false, onPermissionRequest, onQuestionRequest, permissionRequests = [], onPermissionDecision, questionRequest, onQuestionResolve, onPermissionModeChanged, onSubagentTasksChange, recentExpertIds = [], onRememberExpert, onInitialDraftConsumed, showSidePanel = false, responsiveSidebars = null, rightPanelPopupWidth, onRightPanelPopupResize, sidePanelWidth = 280, onSidePanelResize, previewPanelWidth = 640, previewPanelAutoFit = false, onPreviewPanelResize, onPreviewPanelVisibleChange, onPreviewListReservedChange, onRegisterPreviewLeaveGuard, onRegisterRightPanelOpener, onExpandRightPanel, sidePanelCollapsed = false, sidePanelListCollapsed = false, onToggleSidePanel, onRevealPreviewPanel, onToggleSidePanelList, onRevealSidePanelList, sidePanelMaximized = false, onToggleSidePanelMaximized, previewPresenting = false, onTogglePreviewPresentation, showAceCodeAvatar = false, showSessionTime = true, messageAutoCollapse = true, followUpPrompts = true, busySendMode = 'steer', confirmMessageEdit = true, nextStepBox = true, showThinking = false, onConfirmMessageEditChange, sideChatRetention = '30m', summaryPanelWidth, onSummaryPanelResize, onEditWorkspace, summaryPanelOpen = false, onToggleSummaryPanel, nativeSurfacesVisible = true, panelWindow = null }) {
   const ref = useMemo(() => normalizeSessionRef(sessionRef, sessionId), [sessionRef, sessionId]);
   const sid = ref?.sessionId || ref?.id || '';
   // 详情面板拉出成独立窗口时:'panel' = 本页面就是那个面板窗口;'host' = 本页面是主窗口、
@@ -783,6 +785,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
     lastTurnOutcome,
     lastTerminalTurnId,
     trajectoryPartial,
+    pendingReasoning,
     tokenUsage,
     goal,
     todos,
@@ -1247,14 +1250,19 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
     [history, rawItems],
   );
   const composerHistory = useMemo(() => composerHistoryEntries.map((entry) => entry.text), [composerHistoryEntries]);
+  // 关掉「展示思考过程」时恒为空串,思考片段不会让对话投影跟着重算。
+  const livePendingReasoning = showThinking && busy ? String(pendingReasoning || '') : '';
   const renderedItems = useMemo(
     () => projectCollapsedTranscriptItems(rawItems, {
       messageAutoCollapse,
       deferTrailingToolSummary: busy,
       ensureLiveActivity: busy,
       liveTurnId: currentTurnActivityId(rawItems, activeTurnId, sid),
+      // 设置 > 常规 > 对话「展示思考过程」:每个回合的思考汇成一个区域;只是显示,不影响请求。
+      showThinking,
+      pendingReasoning: livePendingReasoning,
     }),
-    [rawItems, busy, activeTurnId, sid, messageAutoCollapse],
+    [rawItems, busy, activeTurnId, sid, messageAutoCollapse, showThinking, livePendingReasoning],
   );
   // 尾部窗口(渐进虚拟化,见 lib/transcriptWindow.js):大会话初始只渲染
   // 最近的一段投影行,DOM 行数从数百降到 ≤ INITIAL_TAIL_ITEMS。窗口状态
@@ -7268,9 +7276,15 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
   let homeContent = null;
   if (!sid && !children) {
     const homeProjectName = selectedHomeWorkspace?.name || '当前项目';
-    const homeProjectTitle = selectedHomeWorkspace?.noWorkspace
+    // 设置 > 外观 > 首页「标题」填了就用用户的原文(不翻译),没填用内置文案。
+    const homeProjectTitle = customHomeTitle({
+      noWorkspace: !!selectedHomeWorkspace?.noWorkspace,
+      workspaceName: homeProjectName,
+      noWorkspaceTitle: homeTitleNoWorkspace,
+      workspaceTitle: homeTitleWorkspace,
+    }) ?? (selectedHomeWorkspace?.noWorkspace
       ? '我们该做什么？'
-      : `我们该在 ${homeProjectName} 中做什么？`;
+      : `我们该在 ${homeProjectName} 中做什么？`);
     const homeProjectLabel = homeWorkspaces.find(w => w.hash === homeWorkspaceHash)?.name
       || selectedHomeWorkspace?.name
       || '当前项目';
@@ -7287,7 +7301,10 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
       >
         <div className="ace-home-panel ace-scrollbar flex-1">
           <div className="ace-home-content">
-            <InteractiveHomeLogo enabled={homeLogoEffectEnabled} />
+            {/* 设置 > 外观 > 首页「图标」:无 = 不画;自定义 = 用户的图;否则是主题的动态 Logo。 */}
+            {homeIconHidden ? null : homeIconUrl
+              ? <CustomHomeIcon url={homeIconUrl} size={homeIconSize} shape={homeIconShape} />
+              : <InteractiveHomeLogo enabled={homeLogoEffectEnabled} />}
             <h1 className="ace-home-title">{homeProjectTitle}</h1>
             <div data-tour-target="home-composer" className="ace-home-composer">
               {questionForView ? (

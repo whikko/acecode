@@ -12,10 +12,11 @@ import {
 
 // 主题风格与动效开关的默认值:空风格 = 主题的第一个风格,动效默认开;子代理头像默认是花瓣;
 // 输入框默认显示预测消息、回复中 Enter 插话(与加这两项设置之前的行为一致);侧边聊天保留半小时;
-// 代码明暗默认跟随主题;天气效果默认只在新建任务首页。
+// 代码明暗默认跟随主题;天气效果默认只在新建任务首页;首页标题两段默认空(= 内置文案)。
 const THEME_STYLE_DEFAULTS = Object.freeze({
   themeVariant: '', themeEffects: true, weatherPlacement: 'home', themeSounds: true, subagentAvatarStyle: 'geometric',
-  followUpPrompts: true, homeIntentPrompts: true, busySendMode: 'steer', confirmMessageEdit: true, nextStepBox: true, sideChatRetention: '30m', codeTheme: 'auto',
+  followUpPrompts: true, homeIntentPrompts: true, busySendMode: 'steer', confirmMessageEdit: true, nextStepBox: true, showThinking: false, sideChatRetention: '30m', codeTheme: 'auto',
+  homeTitleNoWorkspace: '', homeTitleWorkspace: '', homeIconHidden: false, homeIconSize: 48, homeIconShape: 'fit',
 });
 
 async function run(name, fn) {
@@ -126,8 +127,14 @@ await run('API serialization sends a complete compatibility snapshot', () => {
     busy_send_mode: 'steer',
     confirm_message_edit: true,
     next_step_box: true,
+    show_thinking: false,
     side_chat_retention: '30m',
     code_theme: 'auto',
+    home_title_no_workspace: '',
+    home_title_workspace: '',
+    home_icon_hidden: false,
+    home_icon_size: 48,
+    home_icon_shape: 'fit',
   });
 });
 
@@ -320,6 +327,85 @@ await run('天气显示位置缺省只在首页，选择经启动注入、API、
   assert.equal(controller.confirmed().weatherPlacement, 'session');
 });
 
+// 场景:设置 > 外观 > 首页「标题」填了自己的两段文字;桌面版启动注入、daemon 返回都带着它们。
+// 期望:缺省两段都是空串(首页显示内置文案);启动注入的文字直接生效(首页第一帧不闪默认标题);
+// 之后改字号这类别的设置,保存的整份快照里仍带着原文字;带换行的值按与 daemon 相同的规则清理;
+// 旧 daemon 不返回这两个键时不影响解析,按空串处理。
+await run('首页标题缺省为空，经启动注入、API、其它偏好修改后保持', async () => {
+  assert.equal(normalizeAppearancePreferences({}).homeTitleNoWorkspace, '');
+  assert.equal(normalizeAppearancePreferences({}).homeTitleWorkspace, '');
+  assert.equal(normalizeAppearancePreferences({ home_title_workspace: '在\n{workspace}' }).homeTitleWorkspace, '在 {workspace}');
+  assert.equal(parseAppearancePreferences({ theme: 'dark', color_theme: 'orange', font_size: 'small' }).homeTitleWorkspace, '');
+  const canonical = {
+    theme: 'system', color_theme: 'blue', font_size: 'medium',
+    home_title_no_workspace: '今天做点什么', home_title_workspace: '{workspace} 里做什么',
+  };
+  assert.equal(initialAppearancePreferences({ __ACECODE_APPEARANCE__: canonical }).homeTitleNoWorkspace, '今天做点什么');
+
+  const saves = [];
+  const controller = createAppearancePersistenceController({
+    initial: {}, apply: () => {},
+    save: async (value) => { saves.push(value); return value; },
+  });
+  assert.equal(controller.restore(canonical), true);
+  await controller.change({ fontSize: 'large' });
+  assert.equal(saves[0].home_title_no_workspace, '今天做点什么');
+  assert.equal(saves[0].home_title_workspace, '{workspace} 里做什么');
+  await controller.change({ homeTitleWorkspace: '' });
+  assert.equal(saves.at(-1).home_title_workspace, '');
+  assert.equal(saves.at(-1).home_title_no_workspace, '今天做点什么');
+  assert.equal(controller.confirmed().homeTitleWorkspace, '');
+});
+
+// 场景:设置 > 外观 > 首页「图标」选了「无」,首页标题上方不画图标。
+// 期望:缺省为 false(照常显示主题图标);只有显式 true 才隐藏,旧 daemon 不返回这个键、值不是布尔都按 false;
+// 启动注入带着 true 时第一帧就不画图标;之后改字号这类别的设置,整份快照里仍是 true。
+await run('首页图标「无」缺省关闭，经启动注入、API、其它偏好修改后保持', async () => {
+  assert.equal(normalizeAppearancePreferences({}).homeIconHidden, false);
+  assert.equal(normalizeAppearancePreferences({ home_icon_hidden: 'yes' }).homeIconHidden, false);
+  const canonical = { theme: 'system', color_theme: 'blue', font_size: 'medium', home_icon_hidden: true };
+  assert.equal(initialAppearancePreferences({ __ACECODE_APPEARANCE__: canonical }).homeIconHidden, true);
+  const saves = [];
+  const controller = createAppearancePersistenceController({
+    initial: {}, apply: () => {},
+    save: async (value) => { saves.push(value); return value; },
+  });
+  assert.equal(controller.restore(canonical), true);
+  await controller.change({ fontSize: 'large' });
+  assert.equal(saves[0].home_icon_hidden, true);
+  await controller.change({ homeIconHidden: false });
+  assert.equal(saves.at(-1).home_icon_hidden, false);
+});
+
+// 场景:设置 > 外观 > 首页「图标」选了自己的图,把尺寸改成 96、裁切改成圆形。
+// 期望:缺省 48px / 不裁切,旧 daemon 不返回、值不合规都按缺省;启动注入带着的值第一帧就生效;
+// 之后改别的外观设置,整份快照里仍带着这两项;改其中一项不动另一项。
+await run('首页图标尺寸与裁切经启动注入、API、其它偏好修改后保持', async () => {
+  assert.equal(normalizeAppearancePreferences({}).homeIconSize, 48);
+  assert.equal(normalizeAppearancePreferences({}).homeIconShape, 'fit');
+  assert.equal(normalizeAppearancePreferences({ home_icon_size: 500, home_icon_shape: 'star' }).homeIconSize, 48);
+  assert.equal(normalizeAppearancePreferences({ home_icon_size: 500, home_icon_shape: 'star' }).homeIconShape, 'fit');
+  const canonical = { theme: 'system', color_theme: 'blue', font_size: 'medium', home_icon_size: 96, home_icon_shape: 'circle' };
+  const initial = initialAppearancePreferences({ __ACECODE_APPEARANCE__: canonical });
+  assert.equal(initial.homeIconSize, 96);
+  assert.equal(initial.homeIconShape, 'circle');
+  const saves = [];
+  const controller = createAppearancePersistenceController({
+    initial: {}, apply: () => {},
+    save: async (value) => { saves.push(value); return value; },
+  });
+  assert.equal(controller.restore(canonical), true);
+  await controller.change({ fontSize: 'large' });
+  assert.equal(saves[0].home_icon_size, 96);
+  assert.equal(saves[0].home_icon_shape, 'circle');
+  await controller.change({ homeIconShape: 'rounded' });
+  assert.equal(saves.at(-1).home_icon_shape, 'rounded');
+  assert.equal(saves.at(-1).home_icon_size, 96);
+  await controller.change({ homeIconSize: 64 });
+  assert.equal(saves.at(-1).home_icon_size, 64);
+  assert.equal(saves.at(-1).home_icon_shape, 'rounded');
+});
+
 await run('消息折叠切换立即更新，保存失败恢复确认值，连续切换按最后选择落盘', async () => {
   const applied = [];
   let fail = true;
@@ -476,6 +562,24 @@ await run('the next step box switch persists with the other preferences', async 
   await controller.change({ nextStepBox: false });
   await controller.change({ fontSize: 'large' });
   assert.deepEqual(saves.map((value) => value.next_step_box), [false, false]);
+});
+
+// 场景:设置 > 常规 > 对话 打开「展示思考过程」(daemon 的 web_ui.show_thinking)。
+// 期望:默认关;旧 daemon 不返回这个键、或值不是布尔时也按关(不能照「下一步」开关的
+// !== false 写法,那样旧 daemon 会让它变成开);打开后读回为开,随后改别的设置不会被冲回默认。
+await run('the show thinking switch defaults off and persists with the other preferences', async () => {
+  const base = { theme: 'system', color_theme: 'blue', font_size: 'medium' };
+  assert.equal(parseAppearancePreferences(base).showThinking, false);
+  assert.equal(normalizeAppearancePreferences({ show_thinking: 'on' }).showThinking, false);
+  assert.equal(parseAppearancePreferences({ ...base, show_thinking: true }).showThinking, true);
+  const saves = [];
+  const controller = createAppearancePersistenceController({
+    initial: {}, apply: () => {}, save: async (value) => { saves.push(value); return value; },
+  });
+  controller.restore(base);
+  await controller.change({ showThinking: true });
+  await controller.change({ fontSize: 'large' });
+  assert.deepEqual(saves.map((value) => value.show_thinking), [true, true]);
 });
 
 // 场景:设置 > 常规 > 输入框 关掉「生成首页任务建议」(daemon 的 web_ui.home_intent_prompts)。

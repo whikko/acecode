@@ -1,6 +1,7 @@
 #pragma once
 
 #include "auto_review_config.hpp"
+#include "channels_config.hpp"
 #include "desktop_close_behavior.hpp"
 #include "saved_models.hpp"
 #include "config/vocab/pointer_appearance.hpp"
@@ -275,6 +276,10 @@ struct WebUiPreferencesConfig {
     // (task_complete). Off: the WebUI draws no box and the model is told to pass
     // only the summary.
     bool next_step_box = true;
+    // Settings > General > Conversation "Show thinking": draw the model's reasoning
+    // (reasoning_content) in one collapsible block per turn. Display only: requests,
+    // history and what the model is sent do not change. Default off.
+    bool show_thinking = false;
     // How long a finished side chat is kept before returning to its session clears
     // it: half an hour, one day, or never. The WebUI applies it; the transcript
     // itself lives in the page.
@@ -282,6 +287,18 @@ struct WebUiPreferencesConfig {
     // Code blocks and source previews: `auto` follows the light/dark theme; `light` /
     // `dark` is the user's manual switch, cleared by the WebUI when the theme changes.
     std::string code_theme = "auto";   // auto | light | dark
+    // Settings > Appearance > Home: the new-task page's title. Empty keeps the
+    // built-in (translated) sentence; `{workspace}` in the second is replaced by
+    // the project name. The background and icon pictures are files, not config
+    // (routes_home_appearance.cpp).
+    std::string home_title_no_workspace;
+    std::string home_title_workspace;
+    // Settings > Appearance > Home "Icon: none": draw no icon above the heading.
+    bool home_icon_hidden = false;
+    // Same row, custom picture only: its size in CSS px and how it is cropped
+    // (`fit` shows the whole picture; the others fill a square and cut it).
+    int home_icon_size = 48;                // 24..160
+    std::string home_icon_shape = "fit";    // fit | rect | rounded | circle
 };
 
 struct ModelsDevConfig {
@@ -726,7 +743,7 @@ struct AppConfig {
     // Zero disables automatic continuation suggestions.
     int task_suggestion_compact_threshold = 3;
     // Default permission mode for newly-created daemon/Web/Desktop sessions.
-    // Canonical values: default | auto | auto-review | plan | yolo (accept-edits is read as auto).
+    // Canonical values: default | auto | plan | yolo (auto-review and accept-edits alias auto).
     std::string default_permission_mode = "default";
     SandboxConfig sandbox;                       // bash 沙盒(openspec add-auto-mode-sandbox)
     // Fixed one-time startup migration; keep separate from editable sandbox settings.
@@ -736,6 +753,7 @@ struct AppConfig {
     MemoryConfig memory;                         // persistent user memory settings
     SwarmConfig swarm;                           // 蜂群模式（网状）调优
     ChannelImagesConfig channel_images;          // 消息通道的图片消息
+    ChannelsConfig channels;                     // 消息通道的全局设置(/verbose)
     ProjectInstructionsConfig project_instructions; // AGENTS.md / AGENTS.md / CLAUDE.md loader
     CustomInstructionsConfig custom_instructions; // Desktop/Web user-authored prompt context
     std::vector<ConnectorConfig> connectors;      // user-configured desktop connectors
@@ -766,7 +784,7 @@ struct AppConfig {
     ToolchainsConfig toolchains;                 // Agent 工具链目录(进程 PATH 前缀)
     SessionTitleConfig session_title;            // hidden auto session title generation
     SummaryGenerationConfig summary_generation; // optional background title model
-    AutoReviewConfig auto_review;                // 自动模式（试验）的裁决模型
+    AutoReviewConfig auto_review;                // 自动模式的裁决模型
 
     // --- model profiles (openspec/changes/model-profiles) ---
     // 用户维护的命名模型列表。
@@ -810,8 +828,19 @@ inline bool is_valid_web_ui_code_theme(const std::string& value) {
 inline bool is_valid_web_ui_weather_placement(const std::string& value) {
     return value == "home" || value == "session" || value == "both";
 }
+inline constexpr int kWebUiHomeIconSizeMin = 24;
+inline constexpr int kWebUiHomeIconSizeMax = 160;
+inline bool is_valid_web_ui_home_icon_size(long long size) {
+    return size >= kWebUiHomeIconSizeMin && size <= kWebUiHomeIconSizeMax;
+}
+inline bool is_valid_web_ui_home_icon_shape(const std::string& value) {
+    return value == "fit" || value == "rect" || value == "rounded" || value == "circle";
+}
 // Empty, or 1-24 chars of lowercase ASCII words joined by single hyphens.
 bool is_valid_web_ui_theme_variant(const std::string& variant);
+// Home page title text: UTF-8, no control characters, at most 100 code points.
+// Empty is valid and means the built-in sentence.
+bool is_valid_web_ui_home_title(const std::string& title);
 
 nlohmann::json connectors_to_json(const std::vector<ConnectorConfig>& connectors);
 bool parse_connectors_json(const nlohmann::json& value,

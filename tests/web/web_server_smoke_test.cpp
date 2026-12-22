@@ -522,6 +522,8 @@ struct WebServerFixture {
     std::unique_ptr<acecode::channels::core::ChannelHost> channel_host;
     std::mutex channel_mu;
     std::vector<std::shared_ptr<acecode::channels::core::test::FakeTransport>> channel_transports;
+    std::atomic<bool> channel_verbose{false};
+    std::atomic<bool> channel_verbose_fails{false};
 
     std::thread server_thread;
     int port = 0;
@@ -737,6 +739,12 @@ struct WebServerFixture {
             channel_services.broadcast = [broadcast = channel_broadcast](const std::string& type,
                                                                          const json& payload) {
                 if (*broadcast) (*broadcast)(type, payload);
+            };
+            channel_services.conversation.verbose.reload = [this] { return channel_verbose.load(); };
+            channel_services.conversation.verbose.set = [this](bool verbose, std::string*) {
+                if (channel_verbose_fails) return false;
+                channel_verbose = verbose;
+                return true;
             };
             channel_services.make_transport = [this](const std::string& platform,
                                                      const acecode::channels::core::PlatformConfig&,
@@ -1984,6 +1992,25 @@ TEST(WebServerHttp, LoopValidationRejectsMissingModelAndUnregisteredWorkspace) {
                                        cpr::Header{{"Content-Type", "application/json"}});
     ASSERT_EQ(missing_workspace.status_code, 400);
     EXPECT_EQ(json::parse(missing_workspace.text)["error"], "INVALID_WORKSPACE");
+
+    // 桌面版登录账号的模型随页面同步发布进 desktop_catalog,页面上也能选作定时任务的模型。
+    // 回归:以前只认本地保存的模型,只用账号登录的用户建任务一律 INVALID_MODEL。
+    auto catalog = std::make_shared<acecode::DesktopCatalog>();
+    acecode::ModelProfile aurora;
+    aurora.name = "(acecode:42) aurora";
+    aurora.model = "aurora";
+    catalog->profiles.push_back(aurora);
+    {
+        std::unique_lock<std::shared_mutex> lock(fx.app_config_mu);
+        fx.cfg.desktop_catalog = catalog;
+    }
+    body["model_name"] = aurora.name;
+    body.erase("workspace_hash");
+    body.erase("workspace_cwd");
+    auto account_model = cpr::Post(cpr::Url{fx.url("/api/loops")},
+                                   cpr::Body{body.dump()},
+                                   cpr::Header{{"Content-Type", "application/json"}});
+    EXPECT_EQ(account_model.status_code, 201) << account_model.text;
 }
 
 TEST(WebServerHttp, LoopBadJsonReturns400WithoutThrowing) {
@@ -2616,6 +2643,28 @@ TEST(WebServerHttp, ChannelCredentialsAreMaskedAndToggleRoundTrips) {
     EXPECT_EQ(cpr::Post(cpr::Url{fx.url("/api/channels/wechat/enabled")}, headers,
                         cpr::Body{R"({"enabled":true})"}).status_code, 404);
     EXPECT_EQ(cpr::Delete(cpr::Url{fx.url("/api/channels/telegram/access/admin")}).status_code, 400);
+}
+
+// 场景:设置页打开「发送每一步的回复」;请求体不合法;配置写盘失败。
+// 期望:成功时返回的快照就是新值,再次读取一致;不合法 400 BAD_REQUEST;写盘失败 400 并说明,值不变。
+TEST(WebServerHttp, ChannelsSettingsRoundTripVerbose) {
+    WebServerFixture fx;
+    fx.channel_host->start();
+    const cpr::Header headers{{"Content-Type", "application/json"}};
+    const cpr::Url url{fx.url("/api/channels/settings")};
+    EXPECT_EQ(json::parse(cpr::Get(cpr::Url{fx.url("/api/channels")}).text)["settings"], (json{{"verbose", false}}));
+    const auto saved = cpr::Put(url, headers, cpr::Body{R"({"verbose":true})"});
+    ASSERT_EQ(saved.status_code, 200) << saved.text;
+    EXPECT_EQ(json::parse(saved.text)["settings"], (json{{"verbose", true}}));
+    EXPECT_TRUE(fx.channel_verbose);
+    const auto bad = cpr::Put(url, headers, cpr::Body{R"({"verbose":"off"})"});
+    EXPECT_EQ(bad.status_code, 400);
+    EXPECT_EQ(json::parse(bad.text).value("error", ""), "BAD_REQUEST");
+    fx.channel_verbose_fails = true;
+    const auto failed = cpr::Put(url, headers, cpr::Body{R"({"verbose":false})"});
+    EXPECT_EQ(failed.status_code, 400);
+    EXPECT_EQ(json::parse(failed.text).value("message", ""), "保存设置失败");
+    EXPECT_EQ(json::parse(cpr::Get(cpr::Url{fx.url("/api/channels")}).text)["settings"], (json{{"verbose", true}}));
 }
 
 // 场景:机主在 Telegram 里发出第一条消息,通道为其新建并绑定一个无项目会话。
@@ -9429,6 +9478,31 @@ TEST(WebServerHttp, DesktopSidebarExtensionsPersistPinsOrderAndImportOnlyOnce) {
     EXPECT_TRUE(acecode::read_state_flag("another_flag"));
 }
 
+// 场景:桌面版保存侧栏两个分区的排序方式,之后 daemon 换端口重新读取。
+// 期望:未保存时返回 null;保存后原样读回;旧缓存导入(if_absent)不覆盖已有值;
+// 不认识的方式返回 400 且不改动已保存的值;不影响 state.json 里的其它字段。
+TEST(WebServerHttp, DesktopSidebarSortPersistsAndRejectsUnknownModes) {
+    WebServerFixture fx;
+    const std::string url = fx.url("/api/ui/desktop/sidebar-sort");
+    const cpr::Header headers{{"Content-Type", "application/json"}};
+    const json saved = {{"workspaces", "recent"}, {"tasks", "name"}};
+    acecode::write_state_flag("another_flag", true);
+    EXPECT_EQ(cpr::Get(cpr::Url{url}).text, "null");
+    auto put = cpr::Put(cpr::Url{url}, headers, cpr::Body{saved.dump()});
+    ASSERT_EQ(put.status_code, 200) << put.text;
+    EXPECT_EQ(json::parse(put.text), saved);
+    auto import = cpr::Put(cpr::Url{url + "?if_absent=1"}, headers,
+                           cpr::Body{R"({"workspaces":"manual","tasks":"manual"})"});
+    ASSERT_EQ(import.status_code, 200);
+    EXPECT_EQ(json::parse(import.text), saved);
+    for (const char* bad : {R"({"workspaces":"size","tasks":"name"})", R"({"workspaces":"name"})",
+                            R"({"workspaces":1,"tasks":"name"})", "[]", "not json"}) {
+        EXPECT_EQ(cpr::Put(cpr::Url{url}, headers, cpr::Body{bad}).status_code, 400) << bad;
+    }
+    EXPECT_EQ(json::parse(cpr::Get(cpr::Url{url}).text), saved);
+    EXPECT_TRUE(acecode::read_state_flag("another_flag"));
+}
+
 // 场景:首次进入 Desktop 时,当前 guide version 尚未 dismiss。
 TEST(WebServerHttp, GetDesktopOnboardingReturnsUnseenVersion) {
     WebServerFixture fx;
@@ -9835,6 +9909,153 @@ TEST(WebServerHttp, UiPreferencesCodeThemeRoundTrips) {
     EXPECT_EQ(fx.cfg.web_ui.code_theme, "auto");
 }
 
+// 场景:设置 > 外观 > 首页「标题」填了自己的两段文字,之后又改了别的外观设置,最后清空回到默认。
+// 期望:GET 默认两段都是空串(前端显示内置文案);单字段 PUT 只改那一段并落盘,改字号不会把它冲掉;
+// 带换行、超过 100 个字符、非字符串整笔 400,内存配置保持原值;PUT 空串回到默认且不再写进 config.json。
+TEST(WebServerHttp, UiPreferencesHomeTitleRoundTrips) {
+    WebServerFixture fx;
+    const auto url = cpr::Url{fx.url("/api/config/ui-preferences")};
+    const cpr::Header headers{{"Content-Type", "application/json"}};
+    const auto initial = json::parse(cpr::Get(url).text);
+    EXPECT_EQ(initial["home_title_no_workspace"], "");
+    EXPECT_EQ(initial["home_title_workspace"], "");
+    const std::string custom = "\xe5\x9c\xa8 {workspace} \xe9\x87\x8c\xe5\xbf\x99\xe4\xbb\x80\xe4\xb9\x88";
+    auto saved = cpr::Put(url, headers, cpr::Body{json{{"home_title_workspace", custom}}.dump()});
+    ASSERT_EQ(saved.status_code, 200) << saved.text;
+    EXPECT_EQ(json::parse(saved.text)["home_title_workspace"], custom);
+    EXPECT_EQ(json::parse(saved.text)["home_title_no_workspace"], "");
+    auto other = cpr::Put(url, headers, cpr::Body{R"({"font_size":"large"})"});
+    ASSERT_EQ(other.status_code, 200) << other.text;
+    EXPECT_EQ(json::parse(other.text)["home_title_workspace"], custom);
+    EXPECT_EQ(acecode::load_config_from_path((fx.tmp_dir / "config.json").u8string()).web_ui.home_title_workspace, custom);
+    for (const auto& body : {json{{"home_title_no_workspace", "a\nb"}},
+                             json{{"home_title_no_workspace", std::string(101, 'x')}},
+                             json{{"home_title_workspace", 3}, {"font_size", "small"}}}) {
+        auto rejected = cpr::Put(url, headers, cpr::Body{body.dump()});
+        EXPECT_EQ(rejected.status_code, 400) << body.dump() << " " << rejected.text;
+    }
+    EXPECT_EQ(fx.cfg.web_ui.home_title_workspace, custom);
+    EXPECT_EQ(fx.cfg.web_ui.home_title_no_workspace, "");
+    EXPECT_EQ(fx.cfg.web_ui.font_size, "large");
+    auto cleared = cpr::Put(url, headers, cpr::Body{R"({"home_title_workspace":""})"});
+    ASSERT_EQ(cleared.status_code, 200) << cleared.text;
+    EXPECT_EQ(fx.cfg.web_ui.home_title_workspace, "");
+    std::ifstream input(fx.tmp_dir / "config.json");
+    EXPECT_FALSE(json::parse(input)["web_ui"].contains("home_title_workspace"));
+}
+
+// 场景:设置 > 外观 > 首页「图标」选「无」,之后改别的外观设置,再选回「跟随主题」。
+// 期望:GET 默认 false;PUT true 落盘,改字号不会把它冲掉;不是布尔整笔 400 且不改内存值;PUT false 恢复。
+TEST(WebServerHttp, UiPreferencesHomeIconHiddenRoundTrips) {
+    WebServerFixture fx;
+    const auto url = cpr::Url{fx.url("/api/config/ui-preferences")};
+    const cpr::Header headers{{"Content-Type", "application/json"}};
+    EXPECT_EQ(json::parse(cpr::Get(url).text)["home_icon_hidden"], false);
+    auto hidden = cpr::Put(url, headers, cpr::Body{R"({"home_icon_hidden":true})"});
+    ASSERT_EQ(hidden.status_code, 200) << hidden.text;
+    EXPECT_EQ(json::parse(hidden.text)["home_icon_hidden"], true);
+    auto other = cpr::Put(url, headers, cpr::Body{R"({"font_size":"large"})"});
+    ASSERT_EQ(other.status_code, 200) << other.text;
+    EXPECT_EQ(json::parse(other.text)["home_icon_hidden"], true);
+    EXPECT_TRUE(acecode::load_config_from_path((fx.tmp_dir / "config.json").u8string()).web_ui.home_icon_hidden);
+    auto rejected = cpr::Put(url, headers, cpr::Body{R"({"home_icon_hidden":"no","font_size":"small"})"});
+    EXPECT_EQ(rejected.status_code, 400) << rejected.text;
+    EXPECT_TRUE(fx.cfg.web_ui.home_icon_hidden);
+    EXPECT_EQ(fx.cfg.web_ui.font_size, "large");
+    auto shown = cpr::Put(url, headers, cpr::Body{R"({"home_icon_hidden":false})"});
+    ASSERT_EQ(shown.status_code, 200) << shown.text;
+    EXPECT_FALSE(fx.cfg.web_ui.home_icon_hidden);
+}
+
+// 场景:设置 > 外观 > 首页「图标」选了自己的图后改尺寸和裁切,之后再改别的外观设置。
+// 期望:GET 默认 48 / fit;PUT 96 + circle 落盘,改字号不会把它们冲掉;尺寸越界、是小数或布尔,
+// 形状不认识时整笔 400 且不改内存里的任何值(包括同一笔里的字号)。
+TEST(WebServerHttp, UiPreferencesHomeIconSizeAndShapeRoundTrip) {
+    WebServerFixture fx;
+    const auto url = cpr::Url{fx.url("/api/config/ui-preferences")};
+    const cpr::Header headers{{"Content-Type", "application/json"}};
+    const auto initial = json::parse(cpr::Get(url).text);
+    EXPECT_EQ(initial["home_icon_size"], 48);
+    EXPECT_EQ(initial["home_icon_shape"], "fit");
+    auto styled = cpr::Put(url, headers, cpr::Body{R"({"home_icon_size":96,"home_icon_shape":"circle"})"});
+    ASSERT_EQ(styled.status_code, 200) << styled.text;
+    EXPECT_EQ(json::parse(styled.text)["home_icon_size"], 96);
+    EXPECT_EQ(json::parse(styled.text)["home_icon_shape"], "circle");
+    auto other = cpr::Put(url, headers, cpr::Body{R"({"font_size":"large"})"});
+    ASSERT_EQ(other.status_code, 200) << other.text;
+    EXPECT_EQ(json::parse(other.text)["home_icon_size"], 96);
+    const auto saved = acecode::load_config_from_path((fx.tmp_dir / "config.json").u8string());
+    EXPECT_EQ(saved.web_ui.home_icon_size, 96);
+    EXPECT_EQ(saved.web_ui.home_icon_shape, "circle");
+    for (const char* body : {R"({"home_icon_size":161,"font_size":"small"})",
+                             R"({"home_icon_size":23,"font_size":"small"})",
+                             R"({"home_icon_size":64.5,"font_size":"small"})",
+                             R"({"home_icon_size":true,"font_size":"small"})",
+                             R"({"home_icon_size":4294967344,"font_size":"small"})",
+                             R"({"home_icon_shape":"star","font_size":"small"})"}) {
+        auto rejected = cpr::Put(url, headers, cpr::Body{body});
+        EXPECT_EQ(rejected.status_code, 400) << body << " " << rejected.text;
+    }
+    EXPECT_EQ(fx.cfg.web_ui.home_icon_size, 96);
+    EXPECT_EQ(fx.cfg.web_ui.home_icon_shape, "circle");
+    EXPECT_EQ(fx.cfg.web_ui.font_size, "large");
+}
+
+// 场景:设置 > 外观 > 首页「背景」「图标」上传自己的图片、换一张、再点「跟随主题」删掉。
+// 期望:一开始两张都是 null;PUT 一张 PNG 后状态里有版本号和类型,GET 取回的字节与上传的一致;
+// 换成 JPEG 后版本号变了、旧文件被清掉(目录里只剩一份背景);SVG / 文本这类认不出文件头的 415,
+// 超过 4 MiB 的图标 413,不认识的种类 404,失败都不动已有的图;DELETE 后回到 null,再取图 404。
+TEST(WebServerHttp, HomeAppearanceImagesUploadReplaceAndRemove) {
+    WebServerFixture fx;
+    const auto state_url = cpr::Url{fx.url("/api/config/home-appearance")};
+    const auto background_url = cpr::Url{fx.url("/api/config/home-appearance/background")};
+    const auto icon_url = cpr::Url{fx.url("/api/config/home-appearance/icon")};
+    const cpr::Header image_headers{{"Content-Type", "application/octet-stream"}};
+    const auto initial = json::parse(cpr::Get(state_url).text);
+    EXPECT_TRUE(initial["background"].is_null());
+    EXPECT_TRUE(initial["icon"].is_null());
+
+    const std::string png = std::string("\x89PNG\r\n\x1a\n", 8) + "first-image-body";
+    auto put_png = cpr::Put(background_url, image_headers, cpr::Body{png});
+    ASSERT_EQ(put_png.status_code, 200) << put_png.text;
+    const auto after_png = json::parse(put_png.text);
+    ASSERT_TRUE(after_png["background"].is_object());
+    EXPECT_EQ(after_png["background"]["type"], "image/png");
+    const auto png_version = after_png["background"]["version"].get<std::string>();
+    EXPECT_EQ(png_version.size(), 16u);
+    EXPECT_TRUE(after_png["icon"].is_null());
+    auto fetched = cpr::Get(background_url);
+    ASSERT_EQ(fetched.status_code, 200);
+    EXPECT_EQ(fetched.text, png);
+    EXPECT_EQ(fetched.header["Content-Type"], "image/png");
+    EXPECT_EQ(fetched.header["X-Content-Type-Options"], "nosniff");
+
+    const std::string jpeg = std::string("\xFF\xD8\xFF\xE0", 4) + "second-image-body";
+    auto put_jpeg = cpr::Put(background_url, image_headers, cpr::Body{jpeg});
+    ASSERT_EQ(put_jpeg.status_code, 200) << put_jpeg.text;
+    const auto after_jpeg = json::parse(put_jpeg.text);
+    EXPECT_EQ(after_jpeg["background"]["type"], "image/jpeg");
+    EXPECT_NE(after_jpeg["background"]["version"], png_version);
+    EXPECT_EQ(cpr::Get(background_url).text, jpeg);
+    int background_files = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(fx.tmp_dir / "home-appearance")) {
+        if (entry.path().filename().u8string().rfind("background-", 0) == 0) ++background_files;
+    }
+    EXPECT_EQ(background_files, 1);
+
+    EXPECT_EQ(cpr::Put(icon_url, image_headers, cpr::Body{std::string("<svg xmlns=\"http://www.w3.org/2000/svg\"/>")}).status_code, 415);
+    EXPECT_EQ(cpr::Put(icon_url, image_headers, cpr::Body{std::string("\x89PNG\r\n\x1a\n", 8) + std::string(4 * 1024 * 1024, 'x')}).status_code, 413);
+    EXPECT_EQ(cpr::Put(cpr::Url{fx.url("/api/config/home-appearance/wallpaper")}, image_headers, cpr::Body{png}).status_code, 404);
+    const auto after_rejects = json::parse(cpr::Get(state_url).text);
+    EXPECT_TRUE(after_rejects["icon"].is_null());
+    EXPECT_EQ(after_rejects["background"]["type"], "image/jpeg");
+
+    auto removed = cpr::Delete(background_url);
+    ASSERT_EQ(removed.status_code, 200) << removed.text;
+    EXPECT_TRUE(json::parse(removed.text)["background"].is_null());
+    EXPECT_EQ(cpr::Get(background_url).status_code, 404);
+}
+
 // 场景:设置 > 常规 > 输入框 里关掉「显示预测消息」、把「后续消息处理方式」改成排队。
 // 期望:GET 默认返回预测开 + steer;单字段 PUT 只改那一项并落盘,之后改别的设置不会把它冲回默认;
 // 类型不对或不认识的值整笔 400,内存配置保持原值。
@@ -9886,6 +10107,27 @@ TEST(WebServerHttp, UiPreferencesNextStepBoxRoundTrip) {
     auto rejected = cpr::Put(url, headers, cpr::Body{R"({"next_step_box":"off","font_size":"small"})"});
     EXPECT_EQ(rejected.status_code, 400) << rejected.text;
     EXPECT_FALSE(fx.cfg.web_ui.next_step_box);
+    EXPECT_EQ(fx.cfg.web_ui.font_size, "large");
+}
+
+// 场景:设置 > 常规 > 对话 打开「展示思考过程」。
+// 期望:GET 默认返回关;单字段 PUT 只改这一项并落盘,之后改别的设置不会把它冲回默认;
+// 不是布尔值整笔 400,内存配置保持原值。
+TEST(WebServerHttp, UiPreferencesShowThinkingRoundTrip) {
+    WebServerFixture fx;
+    const auto url = cpr::Url{fx.url("/api/config/ui-preferences")};
+    const cpr::Header headers{{"Content-Type", "application/json"}};
+    EXPECT_EQ(json::parse(cpr::Get(url).text)["show_thinking"], false);
+    auto on = cpr::Put(url, headers, cpr::Body{R"({"show_thinking":true})"});
+    ASSERT_EQ(on.status_code, 200) << on.text;
+    EXPECT_EQ(json::parse(on.text)["show_thinking"], true);
+    auto other = cpr::Put(url, headers, cpr::Body{R"({"font_size":"large"})"});
+    ASSERT_EQ(other.status_code, 200) << other.text;
+    EXPECT_EQ(json::parse(other.text)["show_thinking"], true);
+    EXPECT_TRUE(acecode::load_config_from_path((fx.tmp_dir / "config.json").u8string()).web_ui.show_thinking);
+    auto rejected = cpr::Put(url, headers, cpr::Body{R"({"show_thinking":"off","font_size":"small"})"});
+    EXPECT_EQ(rejected.status_code, 400) << rejected.text;
+    EXPECT_TRUE(fx.cfg.web_ui.show_thinking);
     EXPECT_EQ(fx.cfg.web_ui.font_size, "large");
 }
 
@@ -11879,6 +12121,72 @@ TEST(WebServerHttp, HomeIntentPromptsSwitchStopsEveryModelCall) {
     const auto on = cpr::Post(url, cpr::Body{"{}"}, cpr::Timeout{10000});
     ASSERT_EQ(on.status_code, 200) << on.text;
     EXPECT_EQ(json::parse(on.text)["error"], "") << on.text;
+    EXPECT_EQ(calls.load(), 1);
+}
+
+// 场景:登录了 ACECode 账号,本地还留着一个手动填写、能正常用的模型;先是账号里没有 luna,
+// 再是有 luna 但这次请求失败(测试里没有登录凭据),最后用户指定了摘要模型。
+// 期望:前两种情况都只报错、保留原来的卡片,一次都不落到手动填写的模型上;指定摘要模型后才用它。
+// 回归:首页建议认不出账号模型,落到用户手动填写的大模型,每半小时扣一次那把密钥的钱。
+TEST(WebServerHttp, HomeIntentPromptsForAnAccountNeverBillAnotherModel) {
+    std::atomic<int> calls{0};
+    LocalUpdateServer upstream([&](httplib::Server& server) {
+        server.Post("/v1/chat/completions", [&](const httplib::Request&, httplib::Response& response) {
+            ++calls;
+            response.set_content(json{{"choices", json::array({
+                {{"message", {{"role", "assistant"}, {"content", R"({"suggestions":[]})"}}}, {"finish_reason", "stop"}}
+            })}}.dump(), "application/json");
+        });
+    });
+    WebServerFixture fx;
+    ScopedHomeOverride isolated_home(fx.tmp_dir / "home");
+    const auto account = [](const char* model) {
+        auto catalog = std::make_shared<acecode::DesktopCatalog>();
+        acecode::ModelProfile profile;
+        profile.name = std::string("(acecode:7) ") + model; profile.provider = "openai"; profile.model = model;
+        profile.api_protocol = "responses"; profile.base_url = acecode::DesktopCatalog::endpoint;
+        catalog->profiles.push_back(profile);
+        catalog->access_token = [](const std::string&) { return acecode::DesktopAccessToken{}; };
+        return catalog;
+    };
+    {
+        std::lock_guard<std::shared_mutex> lock(fx.app_config_mu);
+        acecode::ModelProfile profile;
+        profile.name = "hand-filled"; profile.provider = "openai"; profile.model = profile.name;
+        profile.base_url = upstream.base_url() + "v1"; profile.api_key = "local-test-key";
+        fx.cfg.saved_models = {profile};
+        fx.cfg.default_model_name = profile.name;
+        fx.cfg.desktop_catalog = account("aurora");
+    }
+    const auto project = fx.projects_dir / "account_scope";
+    std::filesystem::create_directories(project);
+    acecode::SessionMeta meta;
+    meta.id = "account_session"; meta.cwd = fx.cwd; meta.model_preset = "hand-filled"; meta.model_activated_at_ms = 5;
+    meta.last_user_message_at = meta.updated_at = meta.created_at = "2026-12-20T10:00:00Z";
+    ASSERT_TRUE(acecode::SessionStorage::write_meta(acecode::SessionStorage::meta_path(project.string(), meta.id), meta));
+    acecode::ChatMessage message; message.role = "user"; message.content = "Visible input";
+    message.timestamp = meta.last_user_message_at;
+    ASSERT_TRUE(acecode::SessionStorage::append_message(acecode::SessionStorage::session_path(project.string(), meta.id), message));
+    const auto refresh = [&] {
+        const auto response = cpr::Post(cpr::Url{fx.url("/api/home/intent-prompts")},
+                                        cpr::Body{R"({"force":true})"}, cpr::Timeout{20000});
+        EXPECT_EQ(response.status_code, 200) << response.text;
+        return json::parse(response.text);
+    };
+    EXPECT_EQ(refresh()["error"], "MODEL_UNAVAILABLE");
+    {
+        std::lock_guard<std::shared_mutex> lock(fx.app_config_mu);
+        fx.cfg.desktop_catalog = account("gpt-6-luna");
+    }
+    EXPECT_EQ(refresh()["error"], "GENERATION_FAILED");
+    EXPECT_EQ(calls.load(), 0);
+    {
+        std::lock_guard<std::shared_mutex> lock(fx.app_config_mu);
+        fx.cfg.summary_generation.model_name = "hand-filled";
+    }
+    const auto chosen = refresh();
+    EXPECT_EQ(chosen["error"], "");
+    EXPECT_EQ(chosen["model"], "hand-filled");
     EXPECT_EQ(calls.load(), 1);
 }
 
@@ -16092,8 +16400,52 @@ TEST(SessionLoadingSmoke, ParentQueryReadsTheParentsWorkspaceAndHonorsBound) {
     for (const auto& row : rows) EXPECT_EQ(row["parent_session_id"], parent);
 }
 
+// 场景:工作区里有一条没有任何页面订阅的会话(定时任务、消息通道就是这样跑的)。
+// 期望:工作区列表带上它的更新时间,与会话列表一致;没有已加载会话的工作区不带这个字段。
+TEST(WebServerHttp, WorkspaceListCarriesTheNewestLoadedSessionTime) {
+    WebServerFixture fx;
+    const auto idle = fx.tmp_dir / "idle-workspace";
+    std::filesystem::create_directories(idle);
+    const auto busy_ws = fx.workspace_registry->register_new(fx.projects_dir.string(), fx.cwd);
+    const auto idle_ws = fx.workspace_registry->register_new(fx.projects_dir.string(), idle.string());
+    acecode::SessionOptions options;
+    options.cwd = fx.cwd;
+    options.workspace_hash = busy_ws.hash;
+    const auto sid = fx.registry->create(options);
+    acecode::ChatMessage user;
+    user.role = "user";
+    user.content = "hello";
+    fx.registry->acquire(sid)->sm->on_message(user);
+    const auto rows = json::parse(cpr::Get(cpr::Url{fx.url("/api/sessions")}).text);
+    ASSERT_EQ(rows.size(), 1u);
+    const auto updated_at = rows[0].value("updated_at", std::string{});
+    ASSERT_FALSE(updated_at.empty());
+    for (const auto& item : json::parse(cpr::Get(cpr::Url{fx.url("/api/workspaces")}).text)) {
+        if (item["hash"] == busy_ws.hash) {
+            EXPECT_EQ(item.value("active_updated_at", std::string{}), updated_at);
+        }
+        if (item["hash"] == idle_ws.hash) {
+            EXPECT_FALSE(item.contains("active_updated_at"));
+        }
+    }
+}
+
+// 场景:页面对同一个工作区重复订阅状态。
+// 期望:只推一次快照;快照里的会话带上与会话列表相同的 updated_at,折叠的工作区
+// (没有加载会话行)靠它按「最近更新」排序。
 TEST(SessionLoadingSmoke, DuplicateStatusSubscriptionsEmitOneSnapshot) {
     WebServerFixture fx;
+    acecode::SessionOptions options;
+    options.cwd = fx.cwd;
+    const auto sid = fx.registry->create(options);
+    acecode::ChatMessage user;
+    user.role = "user";
+    user.content = "hello";
+    fx.registry->acquire(sid)->sm->on_message(user);
+    const auto rows = json::parse(cpr::Get(cpr::Url{fx.url("/api/sessions")}).text);
+    ASSERT_EQ(rows.size(), 1u);
+    const auto updated_at = rows[0].value("updated_at", std::string{});
+    ASSERT_FALSE(updated_at.empty());
     asio::io_context io;
     asio::ip::tcp::socket socket(io);
     asio::error_code error;
@@ -16130,6 +16482,8 @@ TEST(SessionLoadingSmoke, DuplicateStatusSubscriptionsEmitOneSnapshot) {
     const auto first = received.find(marker);
     ASSERT_NE(first, std::string::npos);
     EXPECT_EQ(received.find(marker, first + marker.size()), std::string::npos);
+    EXPECT_NE(received.find("\"session_id\":\"" + sid + "\""), std::string::npos) << received;
+    EXPECT_NE(received.find("\"updated_at\":\"" + updated_at + "\""), std::string::npos) << received;
     socket.close(error);
 }
 

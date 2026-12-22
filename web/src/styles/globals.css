@@ -1669,9 +1669,8 @@ body {
   height: var(--ace-token-budget-size);
   border-radius: 999px;
 }
+/* 权限 / 模型菜单由 AnchoredMenu 挂到 body、按按钮定位,这里只管外观。 */
 .ace-composer-popup {
-  position: absolute;
-  bottom: calc(100% + 7px);
   z-index: 80;
   border: 1px solid var(--ace-border);
   border-radius: 10px;
@@ -1679,8 +1678,6 @@ body {
   box-shadow: var(--ace-shadow-lg);
 }
 .ace-composer-permission-menu {
-  left: 0;
-  width: 232px;
   padding: 5px;
 }
 .ace-composer-permission-option {
@@ -1693,33 +1690,22 @@ body {
   text-align: left;
   transition: background-color 0.14s ease;
 }
-.ace-composer-model-menu {
-  right: 0;
-  width: 304px;
-  max-width: 360px;
-  overflow: hidden;
-}
-/* Anchor compact menus to the footer so the full menu fits in the chat pane. */
-.ace-composer-model-control[data-compact="true"],
-.ace-composer-permission-control[data-compact="true"] {
-  position: static;
-}
-.ace-composer-model-control[data-compact="true"] .ace-composer-model-menu,
-.ace-composer-permission-control[data-compact="true"] .ace-composer-permission-menu {
-  max-width: 100%;
-}
-.ace-composer-model-menu[data-grouped] {
+/* 窗口矮时只压缩模型列表,标题行(搜索框)和底部按钮不跟着滚走;
+   要压过 .ace-anchored-menu 的 overflow-y: auto。 */
+.ace-composer-popup.ace-composer-model-menu {
   display: flex;
   flex-direction: column;
-  width: min(348px, calc(100vw - 24px));
+  overflow: hidden;
 }
-.ace-composer-model-menu[data-grouped] > :not(.ace-composer-model-options) {
+.ace-composer-model-menu > :not(.ace-composer-model-options) {
   flex-shrink: 0;
+}
+.ace-composer-model-menu .ace-composer-model-options {
+  min-height: 0;
+  overscroll-behavior: contain;
 }
 .ace-composer-model-menu[data-grouped] .ace-composer-model-options {
   max-height: min(50vh, 420px);
-  min-height: 0;
-  overscroll-behavior: contain;
 }
 .ace-composer-model-menu-header {
   height: 34px;
@@ -3195,6 +3181,27 @@ body {
 }
 [data-theme-extend-to-titlebar="false"] .ace-app-shell[data-home-wallpaper="true"]::before { top: var(--ace-topbar-height); }
 [data-theme-extend-to-titlebar="false"] .ace-app-shell[data-home-wallpaper="true"] .ace-topbar { background-color: rgba(var(--ace-surface-rgb), .95); }
+/* 设置 > 外观 > 首页「背景」选了自己的图(lib/homeAppearance.js):整张图取代主题壁纸,
+   只铺在顶栏以下;顶栏与窗口按钮保持没有壁纸时的样子(用户图的深浅未知,白色按钮可能看不见)。
+   外壳此时不带 data-home-wallpaper,主题壁纸那组规则整组不生效。 */
+.ace-app-shell[data-home-background="custom"]::before {
+  content: "";
+  position: absolute;
+  inset: var(--ace-topbar-height) 0 0 var(--ace-home-sidebar-width, 0px);
+  background-color: var(--ace-bg);
+  background-image: var(--ace-home-custom-background-image);
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+  pointer-events: none;
+  transition: left 250ms;
+}
+.ace-app-shell[data-home-background="custom"] :is(.ace-main-content, .ace-home-drop-scope, .ace-home-panel) {
+  background-color: transparent;
+}
+.ace-app-shell[data-home-background="custom"] :is(.ace-home-hint-card, .ace-inputbar-hero-card, .ace-home-project-row) {
+  background-color: rgba(var(--ace-surface-rgb), .95);
+}
 [data-installed-theme] .ace-sidebar .bg-accent-bg {
   background-color: var(--ace-selection);
   color: var(--ace-on-selection);
@@ -3335,6 +3342,28 @@ body {
 .ace-home-content > .ace-home-logo .ace-home-logo-canvas {
   width: 156%;
   height: 156%;
+}
+/* 设置 > 外观 > 首页「图标」的自定义图片(CustomHomeIcon.jsx),按比例放进 Logo 的位置。 */
+.ace-home-logo-image {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+}
+/* 「裁切」:矩形 / 圆角矩形 / 圆形把方框铺满再裁;不裁切(fit)保持上面的整图。 */
+.ace-home-logo:is([data-home-icon-shape="rect"], [data-home-icon-shape="rounded"], [data-home-icon-shape="circle"]) .ace-home-logo-image {
+  object-fit: cover;
+}
+.ace-home-logo[data-home-icon-shape="rounded"] .ace-home-logo-image {
+  border-radius: 22%;
+}
+.ace-home-logo[data-home-icon-shape="circle"] .ace-home-logo-image {
+  border-radius: 50%;
 }
 .ace-home-title {
   margin: 0 0 16px;
@@ -7463,6 +7492,8 @@ a.ace-thread-link:focus-visible {
   pointer-events: none;
   transition: opacity .15s ease;
 }
+/* 配置菜单挂在 body 上,打开后焦点和指针都离开标题行,按钮仍要留着。 */
+.ace-sidebar-section-actions:has([aria-expanded="true"]),
 .ace-sidebar-section-header:hover .ace-sidebar-section-actions,
 .ace-sidebar-section-header:focus-within .ace-sidebar-section-actions {
   opacity: 1;
@@ -7484,7 +7515,11 @@ a.ace-thread-link:focus-visible {
   flex-shrink: 0;
   transition: color .15s ease, background .15s ease;
 }
-.ace-sidebar-heading-collapse-btn:hover,
+/* 侧栏分区标题的按钮悬停只提亮前景:标题行自己已经有 surface-hi 的悬停底色,
+   再铺一层 surface-alt 会在行里多出一块方框。和会话行的置顶 / 归档按钮同一口径。 */
+.ace-sidebar-heading-collapse-btn:hover {
+  color: var(--ace-fg);
+}
 .ace-side-panel-collapse-tree-btn:hover,
 .ace-side-panel-refresh-btn:hover {
   color: var(--ace-fg);

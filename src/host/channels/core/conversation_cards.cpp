@@ -154,8 +154,7 @@ void Conversations::show_mode(const im::Inbound& inbound, const std::string& ses
     const auto current = info ? canonical_permission_mode_name(info->permission_mode) : std::string{};
     auto text = "权限模式:" + (info ? permission_mode_label(current) : std::string("不可用"));
     std::vector<ChoiceOption> options;
-    for (const auto mode : {PermissionMode::Default, PermissionMode::Auto, PermissionMode::AutoReview,
-                            PermissionMode::Yolo}) {
+    for (const auto mode : {PermissionMode::Default, PermissionMode::Auto, PermissionMode::Yolo}) {
         const auto name = permission_mode_name(mode);
         const auto label = permission_mode_label(name);
         const auto command = std::string("/pm ") + name;
@@ -178,6 +177,36 @@ void Conversations::show_effort(const im::Inbound& inbound, const std::string& s
         options.push_back({effort, {}, state->reasoning_effort && *state->reasoning_effort == effort, "/e " + effort});
     options.push_back({"模型预设", {}, !state->reasoning_effort, "/e default"});
     reply_card(inbound, choice_card("思考深度", options, {}, text), "choice");
+}
+
+void Conversations::verbose(const im::Inbound& inbound, bool owner, const std::string& argument) {
+    if (!owner) {
+        reply(inbound, "只有机主可以使用 /verbose。");
+        return;
+    }
+    if (!deps_.verbose.reload || !deps_.verbose.set) {
+        reply(inbound, "当前 ACECode 不支持 /verbose。");
+        return;
+    }
+    if (!argument.empty()) {
+        const bool on = argument == "on";
+        std::string error;
+        if (!deps_.verbose.set(on, &error)) {
+            LOG_WARN("[channels/" + platform_ + "] cannot save /verbose: " + error);
+            reply(inbound, texts::turn_failed("保存设置失败"));
+            return;
+        }
+        reply(inbound, std::string(on ? "已改为每一步的回复都发" : "已改为只发最后一条回复") +
+                           ",对所有消息通道生效。");
+        return;
+    }
+    const bool current = deps_.verbose.reload();
+    std::string text = std::string("回复发送方式:") + (current ? "每一步都发" : "只发最后一条");
+    text += "\n/v on  每一步都发\n/v off  只发最后一条";
+    reply_card(inbound,
+               choice_card("回复发送方式", {{"每一步都发", {}, current, "/v on"}, {"只发最后一条", {}, !current, "/v off"}},
+                           {}, text),
+               "choice");
 }
 
 } // namespace acecode::channels::core

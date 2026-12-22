@@ -277,6 +277,9 @@ public:
     SessionReasoningResult set_reasoning_effort(
         const std::string& id, const std::optional<std::string>& effort);
     bool model_profile_used_by_busy_session(const std::string& model_name) const;
+    // 先读入 config.json 的改动,再看新建会话能不能按这个名字找到模型(含账号模型)。
+    // 定时任务启动前用;没接配置时返回 nullopt。
+    std::optional<bool> has_model_profile(const std::string& model_name);
     // Recompute and publish only the context budget for active sessions that
     // still reference model_name. Stable-name edits only: a renamed profile is
     // intentionally not treated as the same reference.
@@ -436,7 +439,7 @@ public:
     // Persists the mode and publishes it for the session's next turn.
     bool set_swarm_mode(const std::string& id, SwarmMode mode, std::string* error = nullptr);
     std::optional<SwarmMode> swarm_mode(const std::string& id) const;
-    // 自动模式（试验）:当前配置下的裁决模型(没配置或名字已不存在时 profile 为空)。
+    // 自动模式:当前配置下的裁决模型(没配置或名字已不存在时 profile 为空)。
     AutoReviewModelChoice auto_review_model_snapshot() const;
     // 输入框预测消息:回合结束时生成并存盘,打开会话只读(session_registry_follow_up.cpp)。
     FollowUpPromptService& follow_up_prompts() { return follow_up_prompts_; }

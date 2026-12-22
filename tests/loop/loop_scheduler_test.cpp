@@ -471,10 +471,11 @@ TEST(LoopScheduler, DueRunCreatesVisibleSessionAndCapturesTerminalEvent) {
 }
 
 // 场景:同一工作区两个任务同一时刻到点;调度线程逐个同步启动,第一个启动时建会话
-// 耗时 6 秒(建 worktree、清理旧会话在真实环境里都可能这么慢,这里推进假时钟模拟)。
+// 耗时超过宽限(50 秒;建 worktree、清理旧会话在真实环境里都可能这么慢,这里推进假时钟模拟)。
 // 期望:两个任务都开出自己的会话,没有一条运行记录是错过。
-// 回归:调度循环每一圈先把「到点超过 5 秒还没领」的任务记成 missed/daemon_offline,
-// 第二个任务排在第一个的启动后面,被当成离线错过、不再运行。
+// 回归:调度循环每一圈先把「到点超过宽限还没领」的任务记成 missed/daemon_offline,
+// 第二个任务排在第一个的启动后面,被当成离线错过、不再运行。跳幅必须大于宽限,
+// 否则不靠积压规则也能通过,测试就空转了。
 TEST(LoopScheduler, SlowLaunchDoesNotMissOtherTasksDueAtTheSameTime) {
     const auto root = std::filesystem::temp_directory_path() /
         ("acecode-loop-scheduler-" + generate_uuid());
@@ -502,7 +503,7 @@ TEST(LoopScheduler, SlowLaunchDoesNotMissOtherTasksDueAtTheSameTime) {
     constexpr std::int64_t now = 2'000'000;
     std::atomic<std::int64_t> clock{now};
     FakeLoopSessionClient client;
-    client.before_create = [&clock] { clock += 6'000; };
+    client.before_create = [&clock] { clock += kLoopLiveWakeGraceMs + 5'000; };
     LoopStore store(root / "loops.sqlite3");
     StoreError error;
     ASSERT_TRUE(store.initialize(&error)) << error.message;
@@ -517,6 +518,8 @@ TEST(LoopScheduler, SlowLaunchDoesNotMissOtherTasksDueAtTheSameTime) {
         loop.workspace_cwd = root.string();
         loop.schedule.kind = ScheduleKind::Once;
         loop.schedule.once_at_ms = now;
+        // 关掉错过后补跑:打开时第二个任务不靠积压规则也会补跑,这条测试就守不住积压规则了。
+        loop.catch_up_missed = false;
         auto created = store.create_loop(loop, now - 1, &error);
         ASSERT_TRUE(created.has_value()) << error.message;
         ids.push_back(created->id);
@@ -542,6 +545,359 @@ TEST(LoopScheduler, SlowLaunchDoesNotMissOtherTasksDueAtTheSameTime) {
     EXPECT_NE(second_runs.front().status, RunStatus::Missed) << second_runs.front().reason;
     EXPECT_FALSE(second_runs.front().session_id.empty());
     EXPECT_EQ(client.create_count, 2);
+}
+
+constexpr std::int64_t kTimingNow = 2'000'000;
+constexpr std::int64_t kTestPollMs = 20;
+
+ModelProfile stub_model(const std::string& name) {
+    ModelProfile model;
+    model.name = name;
+    model.provider = "openai";
+    model.model = "stub";
+    return model;
+}
+
+// 下面几条调度时机测试共用:临时目录、带 model-a 的配置、空会话注册表、假会话客户端、
+// 可以随手拨动的假时钟。dir 放第一个,最后析构,删目录时数据库已经关了。
+struct SchedulerTimingHarness {
+    struct TempDir {
+        std::filesystem::path path;
+        ~TempDir() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    } dir{std::filesystem::temp_directory_path() / ("acecode-loop-timing-" + generate_uuid())};
+    AppConfig config;
+    ToolExecutor tools;
+    PermissionManager permissions;
+    std::unique_ptr<SessionRegistry> registry;
+    FakeLoopSessionClient client;
+    LoopStore store{dir.path / "loops.sqlite3"};
+    std::atomic<std::int64_t> clock{kTimingNow};
+    bool ready = false;
+
+    explicit SchedulerTimingHarness(const std::function<void(SessionRegistryDeps&)>& customize = {}) {
+        std::filesystem::create_directories(dir.path);
+        config.saved_models.push_back(stub_model("model-a"));
+        SessionRegistryDeps deps;
+        deps.tools = &tools;
+        deps.cwd = dir.path.string();
+        deps.no_workspace_cache_root = (dir.path / "no-workspace").string();
+        deps.template_permissions = &permissions;
+        if (customize) customize(deps);
+        registry = std::make_unique<SessionRegistry>(std::move(deps));
+        StoreError error;
+        ready = store.initialize(&error);
+    }
+
+    // 直接写库建一个单次任务(不经过调度器的 notify),返回任务 id。
+    std::string add_once_task(std::int64_t once_at, const std::string& model = "model-a",
+                              bool catch_up_missed = true) {
+        auto loop = sample_loop();
+        loop.id.clear();
+        loop.model_name = model;
+        loop.catch_up_missed = catch_up_missed;
+        loop.workspace_hash = "workspace";
+        loop.workspace_cwd = dir.path.string();
+        loop.schedule.kind = ScheduleKind::Once;
+        loop.schedule.once_at_ms = once_at;
+        StoreError error;
+        auto created = store.create_loop(loop, once_at - 1, &error);
+        return created ? created->id : std::string{};
+    }
+
+    std::unique_ptr<LoopScheduler> make_scheduler() {
+        return std::make_unique<LoopScheduler>(
+            store, *registry, client, config, [this] { return clock.load(); }, kTestPollMs);
+    }
+
+    // 等这个任务的第一条运行记录走到终态(完成 / 失败 / 错过),最多 2 秒。
+    std::optional<LoopRun> wait_terminal_run(const std::string& id) {
+        for (int i = 0; i < 200; ++i) {
+            const auto runs = store.list_runs(id);
+            if (!runs.empty() && (runs.front().status == RunStatus::Completed ||
+                                  runs.front().status == RunStatus::Failed ||
+                                  runs.front().status == RunStatus::Missed)) {
+                return runs.front();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return std::nullopt;
+    }
+};
+
+// 触发场景:每天到点的任务,调度线程在电脑休眠前算好了等待;休眠的时间不计入等待,
+// 醒来时已经过点 30 秒(这里不发 notify,直接把假时钟拨到到点后 30 秒来模拟)。
+// 期望:调度线程在一个轮询周期内自己发现,照常运行,不记成错过。
+// 回归:以前一次等到下次到点(这里要真等 60 秒才醒),醒来又只给 5 秒宽限;会休眠的
+// 笔记本上每天到点的任务几乎都被记成 missed/daemon_offline。
+TEST(LoopScheduler, LateWakeWithinGraceStillRunsWithoutNotify) {
+    SchedulerTimingHarness h;
+    ASSERT_TRUE(h.ready);
+    const auto due = kTimingNow + 60'000;
+    const auto id = h.add_once_task(due);
+    ASSERT_FALSE(id.empty());
+    auto scheduler = h.make_scheduler();
+    ASSERT_TRUE(scheduler->start());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(h.store.list_runs(id).empty());
+
+    h.clock = due + 30'000;
+    const auto run = h.wait_terminal_run(id);
+    scheduler->stop();
+    ASSERT_TRUE(run.has_value());
+    EXPECT_EQ(run->status, RunStatus::Completed) << run->reason;
+    EXPECT_EQ(h.client.create_count, 1);
+}
+
+// 触发场景:关掉「错过后补跑」的任务,电脑在到点时正睡着,醒来时已经过点超过宽限。
+// 期望:记为错过(daemon_offline),不补跑,也不建会话。
+TEST(LoopScheduler, LateWakeBeyondGraceIsRecordedAsMissed) {
+    SchedulerTimingHarness h;
+    ASSERT_TRUE(h.ready);
+    const auto due = kTimingNow + 60'000;
+    const auto id = h.add_once_task(due, "model-a", false);
+    ASSERT_FALSE(id.empty());
+    auto scheduler = h.make_scheduler();
+    ASSERT_TRUE(scheduler->start());
+
+    h.clock = due + kLoopLiveWakeGraceMs + 60'000;
+    const auto run = h.wait_terminal_run(id);
+    scheduler->stop();
+    ASSERT_TRUE(run.has_value());
+    EXPECT_EQ(run->status, RunStatus::Missed);
+    EXPECT_EQ(run->reason, "daemon_offline");
+    EXPECT_EQ(h.client.create_count, 0);
+}
+
+// 触发场景:默认打开「错过后补跑」的任务,电脑在到点时正睡着,醒来时已经过点超过宽限。
+// 期望:醒来后补跑一次,不记错过。
+TEST(LoopScheduler, LateWakeBeyondGraceCatchesUpOnce) {
+    SchedulerTimingHarness h;
+    ASSERT_TRUE(h.ready);
+    const auto due = kTimingNow + 60'000;
+    const auto id = h.add_once_task(due);
+    ASSERT_FALSE(id.empty());
+    auto scheduler = h.make_scheduler();
+    ASSERT_TRUE(scheduler->start());
+
+    h.clock = due + kLoopLiveWakeGraceMs + 60'000;
+    const auto run = h.wait_terminal_run(id);
+    scheduler->stop();
+    ASSERT_TRUE(run.has_value());
+    EXPECT_EQ(run->status, RunStatus::Completed) << run->reason;
+    EXPECT_EQ(run->scheduled_at_ms, due);
+    EXPECT_EQ(h.client.create_count, 1);
+}
+
+// 触发场景:每分钟一次的任务,电脑关了 8 小时,开机后 daemon 才起来(走 start() 那条路)。
+// 期望:480 次错过只补跑一次,之后下次时间在将来,不再连续领取。
+// 回归:合并若不在领取时做,会被逐次领取、连跑几百次。
+TEST(LoopScheduler, StartupHoursLaterRunsAnEveryMinuteTaskOnlyOnce) {
+    SchedulerTimingHarness h;
+    ASSERT_TRUE(h.ready);
+    auto every_minute = sample_loop();
+    every_minute.id.clear();
+    every_minute.model_name = "model-a";
+    every_minute.schedule.kind = ScheduleKind::Interval;
+    every_minute.schedule.interval_value = 1;
+    every_minute.schedule.interval_unit = IntervalUnit::Minutes;
+    every_minute.schedule.anchor_ms = kTimingNow;
+    const auto created = h.store.create_loop(every_minute, kTimingNow - 1);
+    ASSERT_TRUE(created.has_value());
+
+    h.clock = kTimingNow + 8 * kLoopHourMs + 30'000;
+    auto scheduler = h.make_scheduler();
+    ASSERT_TRUE(scheduler->start());
+    const auto run = h.wait_terminal_run(created->id);
+    // 多给几个轮询周期,确认没有接着领第二次。
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    scheduler->stop();
+    ASSERT_TRUE(run.has_value());
+    EXPECT_EQ(run->status, RunStatus::Completed) << run->reason;
+    EXPECT_EQ(run->missed_count, 8 * 60 + 1);
+    EXPECT_EQ(h.store.list_runs(created->id).size(), 1u);
+    EXPECT_EQ(h.client.create_count, 1);
+    const auto loop = h.store.get_loop(created->id);
+    ASSERT_TRUE(loop.has_value());
+    EXPECT_GT(loop->next_run_at_ms.value_or(0), h.clock.load());
+}
+
+// 触发场景:到点后 20 秒 daemon 才起来(升级重启、开另一个工作区新起 daemon、刚开机)。
+// 期望:启动时与调度循环用同一个宽限,这次照常运行。
+// 回归:启动时零宽限,刚过点的任务直接记成错过;别的 daemon 正要领的任务也会被新起的
+// daemon 抢先记成错过。
+TEST(LoopScheduler, StartupShortlyAfterDueTimeStillRuns) {
+    SchedulerTimingHarness h;
+    ASSERT_TRUE(h.ready);
+    const auto id = h.add_once_task(kTimingNow);
+    ASSERT_FALSE(id.empty());
+    h.clock = kTimingNow + 20'000;
+    auto scheduler = h.make_scheduler();
+    ASSERT_TRUE(scheduler->start());
+    const auto run = h.wait_terminal_run(id);
+    scheduler->stop();
+    ASSERT_TRUE(run.has_value());
+    EXPECT_EQ(run->status, RunStatus::Completed) << run->reason;
+}
+
+// 触发场景:调度器启动时库里没有任务,之后别的进程(另一个工作区的 daemon)直接往
+// 共用的任务库里写了一个任务,本进程收不到 notify_changed。
+// 期望:下一个轮询周期就看到它,到点照常运行。
+// 回归:以前没有任务时无限期等待,只有本进程改任务才会醒。
+TEST(LoopScheduler, TaskWrittenByAnotherProcessIsPickedUpWithoutNotify) {
+    SchedulerTimingHarness h;
+    ASSERT_TRUE(h.ready);
+    auto scheduler = h.make_scheduler();
+    ASSERT_TRUE(scheduler->start());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    const auto due = kTimingNow + 1'000;
+    const auto id = h.add_once_task(due);
+    ASSERT_FALSE(id.empty());
+    h.clock = due;
+    const auto run = h.wait_terminal_run(id);
+    scheduler->stop();
+    ASSERT_TRUE(run.has_value());
+    EXPECT_EQ(run->status, RunStatus::Completed) << run->reason;
+}
+
+// 触发场景:桌面版两个工作区各一个 daemon。用户在 A 里新加模型 model-b 并建任务;到点时
+// 由 B 领到,而 B 内存里的配置还没有 model-b(只在发消息前才读入 config.json 的改动)。
+// 这里调度器自己的配置和注册表的配置都没有 model-b,注册表的刷新回调会把它读进来。
+// 期望:启动前先刷新配置,model-b 的任务照常运行、不被停用;配置里真没有的 model-c
+// 仍按原规则记 model_unavailable 并停用任务。
+// 回归:以前只看本进程内存里的旧模型表,model-b 的任务被判不可用并停用,之后再也不触发。
+TEST(LoopScheduler, ModelAddedByAnotherProcessIsReadBeforeLaunch) {
+    AppConfig live_config;
+    live_config.saved_models.push_back(stub_model("model-a"));
+    std::atomic<int> syncs{0};
+    SchedulerTimingHarness h([&live_config, &syncs](SessionRegistryDeps& deps) {
+        deps.config = &live_config;
+        deps.sync_model_config = [&live_config, &syncs] {
+            ++syncs;
+            if (live_config.saved_models.size() == 1) {
+                live_config.saved_models.push_back(stub_model("model-b"));
+            }
+        };
+    });
+    ASSERT_TRUE(h.ready);
+    const auto synced_id = h.add_once_task(kTimingNow, "model-b");
+    ASSERT_FALSE(synced_id.empty());
+    // 停用会按当前时间重算日程,已过点的单次任务重算不出来、停不掉,所以这条用每小时一次。
+    auto hourly = sample_loop();
+    hourly.id.clear();
+    hourly.model_name = "model-c";
+    hourly.schedule.kind = ScheduleKind::Interval;
+    hourly.schedule.interval_value = 1;
+    hourly.schedule.interval_unit = IntervalUnit::Hours;
+    hourly.schedule.anchor_ms = kTimingNow;
+    const auto missing_created = h.store.create_loop(hourly, kTimingNow - 1);
+    ASSERT_TRUE(missing_created.has_value());
+    const auto missing_id = missing_created->id;
+    auto scheduler = h.make_scheduler();
+    ASSERT_TRUE(scheduler->start());
+    const auto synced = h.wait_terminal_run(synced_id);
+    const auto missing = h.wait_terminal_run(missing_id);
+    // 运行记录先写失败、随后才停用任务,等停用落库再停调度器。
+    for (int i = 0; i < 200; ++i) {
+        const auto loop = h.store.get_loop(missing_id);
+        if (loop && !loop->enabled) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    scheduler->stop();
+
+    ASSERT_TRUE(synced.has_value());
+    EXPECT_EQ(synced->status, RunStatus::Completed) << synced->reason;
+    EXPECT_GE(syncs.load(), 1);
+    const auto synced_loop = h.store.get_loop(synced_id);
+    ASSERT_TRUE(synced_loop.has_value());
+    EXPECT_TRUE(synced_loop->enabled);
+
+    ASSERT_TRUE(missing.has_value());
+    EXPECT_EQ(missing->status, RunStatus::Failed);
+    EXPECT_EQ(missing->reason, "model_unavailable");
+    const auto missing_loop = h.store.get_loop(missing_id);
+    ASSERT_TRUE(missing_loop.has_value());
+    EXPECT_FALSE(missing_loop->enabled);
+}
+
+// 账号模型测试共用:注册表接一份「活」配置,刷新回调被调到第 publish_on_call 次时才把
+// 账号模型目录发布进去(0 = 永远不发布),模拟桌面页面第一次同步之前的那段时间。
+struct AccountCatalogFeed {
+    AppConfig live_config;
+    std::atomic<int> syncs{0};
+    int publish_on_call = 0;
+
+    std::function<void(SessionRegistryDeps&)> wire() {
+        return [this](SessionRegistryDeps& deps) {
+            deps.config = &live_config;
+            deps.sync_model_config = [this] {
+                const int call = ++syncs;
+                if (publish_on_call == 0 || call < publish_on_call || live_config.desktop_catalog) return;
+                auto catalog = std::make_shared<DesktopCatalog>();
+                ModelProfile aurora = stub_model("(acecode:42) aurora");
+                catalog->profiles.push_back(aurora);
+                live_config.desktop_catalog = catalog;
+            };
+        };
+    }
+};
+
+// 触发场景:开机后桌面版刚把 daemon 拉起来,一个用账号模型的任务就到点了;账号模型要等
+// 页面第一次同步才发布进配置,调度器领到任务时还没有。
+// 期望:启动后的等待期内反复核对,目录一到就照常运行,任务保持启用。
+// 回归:没有等待时,这类任务开机后第一次到点必然失败。
+TEST(LoopScheduler, AccountModelPublishedShortlyAfterStartupStillRuns) {
+    AccountCatalogFeed feed;
+    feed.publish_on_call = 3;
+    SchedulerTimingHarness h(feed.wire());
+    ASSERT_TRUE(h.ready);
+    const auto id = h.add_once_task(kTimingNow, "(acecode:42) aurora");
+    ASSERT_FALSE(id.empty());
+    auto scheduler = h.make_scheduler();
+    ASSERT_TRUE(scheduler->start());
+    const auto run = h.wait_terminal_run(id);
+    scheduler->stop();
+    ASSERT_TRUE(run.has_value());
+    EXPECT_EQ(run->status, RunStatus::Completed) << run->reason;
+    EXPECT_GE(feed.syncs.load(), 3);
+    EXPECT_EQ(h.client.create_count, 1);
+}
+
+// 触发场景:用账号模型的每小时任务到点,但账号模型一直没有(退出了登录、换了账号、
+// 页面始终没打开),等待期也过了。
+// 期望:本次记失败,原因 account_model_unavailable,任务保持启用,下次到点再试。
+// 回归:以前与本地模型一样记 model_unavailable 并停用任务,重新登录后任务也不会再触发。
+TEST(LoopScheduler, MissingAccountModelFailsTheRunButKeepsTheTaskEnabled) {
+    AccountCatalogFeed feed;
+    SchedulerTimingHarness h(feed.wire());
+    ASSERT_TRUE(h.ready);
+    auto hourly = sample_loop();
+    hourly.id.clear();
+    hourly.model_name = "(acecode:42) aurora";
+    hourly.schedule.kind = ScheduleKind::Interval;
+    hourly.schedule.interval_value = 1;
+    hourly.schedule.interval_unit = IntervalUnit::Hours;
+    hourly.schedule.anchor_ms = kTimingNow;
+    const auto created = h.store.create_loop(hourly, kTimingNow - 1);
+    ASSERT_TRUE(created.has_value());
+    auto scheduler = h.make_scheduler();
+    ASSERT_TRUE(scheduler->start());
+    // 先等任务被领走(运行记录出现、停在等账号模型),再把时钟拨过等待期;
+    // 先拨时钟的话,这次到点会因超出宽限被记成错过,测的就不是这条路了。
+    for (int i = 0; i < 200 && h.store.list_runs(created->id).empty(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_FALSE(h.store.list_runs(created->id).empty());
+    h.clock = kTimingNow + kAccountModelStartupWaitMs + 1;
+    const auto run = h.wait_terminal_run(created->id);
+    scheduler->stop();
+    ASSERT_TRUE(run.has_value());
+    EXPECT_EQ(run->status, RunStatus::Failed);
+    EXPECT_EQ(run->reason, "account_model_unavailable");
+    EXPECT_EQ(h.client.create_count, 0);
+    const auto loop = h.store.get_loop(created->id);
+    ASSERT_TRUE(loop.has_value());
+    EXPECT_TRUE(loop->enabled);
 }
 
 TEST(LoopScheduler, OverlappingManualRunsCreateSeparateSessionsAndPreserveDisabledTask) {

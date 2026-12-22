@@ -10,6 +10,8 @@ import {
   loopStatusDot,
   loopSessionCleanupLabel,
   loopFormForTemplate,
+  loopModelLabel,
+  loopModelOptions,
   setLoopSessionCleanup,
   validateLoopForm,
   MAX_KEEP_RECENT_SESSIONS,
@@ -65,6 +67,7 @@ function AddLoopDialog({ loop = null, template = null, models, defaultModelName,
   const update = (key, value) => setForm((prev) => ({ ...prev, [key]: value }));
   const updateCleanup = (key, checked) => setForm((prev) => setLoopSessionCleanup(prev, key, checked));
   const cleanupOn = form.autoArchiveOldSessions === true || form.autoDeleteOldSessions === true;
+  const modelOptions = useMemo(() => loopModelOptions(models, form.modelName), [models, form.modelName]);
 
   useEffect(() => {
     if (!form.modelName && models[0]?.name) update('modelName', models[0].name);
@@ -169,14 +172,14 @@ function AddLoopDialog({ loop = null, template = null, models, defaultModelName,
                   value={form.modelName}
                   onChange={(e) => update('modelName', e.target.value)}
                 >
-                  {!models.length && <option value="">暂无可用模型</option>}
-                  {models.map((model) => <option key={model.name} value={model.name}>{model.name}</option>)}
+                  {!modelOptions.length && <option value="">暂无可用模型</option>}
+                  {modelOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                 </select>
               </div>
             </div>
           </Field>
 
-          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5" role="group" aria-label="执行频率">
+          <div className="flex flex-wrap items-center gap-2.5" role="group" aria-label="执行频率">
             <span className="shrink-0 text-[12px] font-medium text-fg-2">执行频率</span>
             <div className="inline-flex shrink-0 rounded-md border border-border overflow-hidden">
               {[['period', '周期'], ['interval', '按间隔'], ['once', '单次']].map(([value, label]) => (
@@ -208,6 +211,15 @@ function AddLoopDialog({ loop = null, template = null, models, defaultModelName,
               </div>
             )}
             {form.scheduleKind === 'once' && <input type="datetime-local" aria-label="单次执行时间" className={inputClass('!w-[184px] shrink-0')} value={form.onceAt} onChange={(e) => update('onceAt', e.target.value)} />}
+            <label className="ml-auto h-8 px-2.5 rounded-md border border-border bg-bg flex shrink-0 items-center gap-1.5 text-[11px] text-fg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.catchUpMissed !== false}
+                onChange={(e) => update('catchUpMissed', e.target.checked)}
+                className="h-3.5 w-3.5 accent-accent"
+              />
+              <span>错过后补跑</span>
+            </label>
           </div>
 
           {form.scheduleKind === 'period' && form.period === 'weekly' && (
@@ -317,14 +329,14 @@ export function LoopPage({ onOpenSession, onSmartAdd }) {
   const activityRefresh = useRef(Promise.resolve());
 
   const refreshModels = useCallback(async () => {
-    try { setModels(normalizeList(await api.listModels(), 'models')); }
+    try { setModels(normalizeList(await api.listModels(true), 'models')); }
     catch (e) { toast({ kind: 'err', text: '刷新模型失败：' + (e?.message || '') }); }
   }, []);
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const [loopData, workspaceData, modelData, defaultModel] = await Promise.all([
-        api.listLoops(), api.listWorkspaces(), api.listModels(), api.getDefaultModel().catch(() => ({ name: '' })),
+        api.listLoops(), api.listWorkspaces(), api.listModels(true), api.getDefaultModel().catch(() => ({ name: '' })),
       ]);
       setLoops(normalizeList(loopData, 'loops'));
       setWorkspaces(normalizeList(workspaceData, 'workspaces'));
@@ -469,7 +481,7 @@ export function LoopPage({ onOpenSession, onSmartAdd }) {
                             workspace?.name || '无工作空间',
                             loop.workspace_hash ? (loop.use_worktree ? 'worktree' : '当前工作区') : '',
                             loop.permission_mode === 'default' ? '默认权限' : '完全访问权限',
-                            loop.model_name,
+                            loopModelLabel(loop.model_name),
                             loopSessionCleanupLabel(loop),
                           ].filter(Boolean).join(' · ')}
                         </p>

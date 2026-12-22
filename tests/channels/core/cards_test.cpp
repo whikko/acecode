@@ -203,19 +203,20 @@ TEST(ChannelCards, HelpTextIncludesAllCommands) {
         "/skills(/sk) [关键词|页码] 列出可用技能,发送 /技能名 使用\n"
         "【设置】\n"
         "/model(/m) [名称] 查看或切换模型\n"
-        "/mode(/pm) [default|auto|auto-review|yolo] 查看或切换权限模式\n"
+        "/mode(/pm) [default|auto|yolo] 查看或切换权限模式\n"
         "/yolo(/y) 切换到完全访问权限\n"
         "/effort(/e) [档位|default] 查看或切换思考深度\n"
         "/sandbox(/sb) [on|off] 查看或开关命令沙盒\n"
         "/memory(/me) [list|view|forget|flush|on|off] 管理记忆\n"
         "/lsp(/l) 语言服务器状态\n"
+        "/verbose(/v) [on|off] 每一步的回复都发,或只发最后一条\n"
         "【确认】\n"
         "/approve(/a) <编号>、/deny(/d) <编号> 处理权限请求\n"
         "/aq(/q) <序号|答案> 回答提问\n"
         "其它文字会直接发给当前会话。";
     EXPECT_EQ(texts::help(true), expected);
     EXPECT_EQ(texts::help(false),
-              expected + "\n(你只能在自己创建的会话之间切换和引用。只有机主可以查询或指定工作区、管理记忆。)");
+              expected + "\n(你只能在自己创建的会话之间切换和引用。只有机主可以查询或指定工作区、管理记忆、使用 /verbose。)");
 }
 
 // 场景:交给插件的命令表(set_commands)。

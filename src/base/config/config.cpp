@@ -11,6 +11,7 @@
 #include "network_config.hpp"
 #include "config/vocab/theme_id.hpp"
 #include "utils/constants.hpp"
+#include "utils/encoding.hpp"
 #include "utils/atomic_file.hpp"
 #include "utils/logger.hpp"
 #include "utils/http_url_validation.hpp"
@@ -243,6 +244,17 @@ bool is_valid_web_ui_theme_variant(const std::string& variant) {
         const bool word = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
         if (!word && (c != '-' || previous == '-')) return false;
         previous = c;
+    }
+    return true;
+}
+
+bool is_valid_web_ui_home_title(const std::string& title) {
+    if (!is_valid_utf8(title)) return false;
+    std::size_t code_points = 0;
+    for (const char byte : title) {
+        const auto c = static_cast<unsigned char>(byte);
+        if (c < 0x20 || c == 0x7f) return false;
+        if ((c & 0xC0) != 0x80 && ++code_points > 100) return false;
     }
     return true;
 }
@@ -527,6 +539,13 @@ std::vector<std::string> validate_config(const AppConfig& cfg) {
         errors.push_back("web_ui.code_theme must be one of: auto, light, dark");
     if (!is_valid_web_ui_theme_variant(cfg.web_ui.theme_variant))
         errors.push_back("web_ui.theme_variant must be empty or a lowercase variant ID");
+    if (!is_valid_web_ui_home_title(cfg.web_ui.home_title_no_workspace) ||
+        !is_valid_web_ui_home_title(cfg.web_ui.home_title_workspace))
+        errors.push_back("web_ui.home_title_* must be at most 100 characters without control characters");
+    if (!is_valid_web_ui_home_icon_size(cfg.web_ui.home_icon_size))
+        errors.push_back("web_ui.home_icon_size must be between 24 and 160");
+    if (!is_valid_web_ui_home_icon_shape(cfg.web_ui.home_icon_shape))
+        errors.push_back("web_ui.home_icon_shape must be one of: fit, rect, rounded, circle");
     if (cfg.web.remote_port < 0 || cfg.web.remote_port > 65535) {
         errors.push_back(
             "web.remote_port out of range (0-65535): " +
@@ -939,6 +958,7 @@ static AppConfig load_config_from_path_once(
             if (j.contains("memory")) load_memory_config_json(j["memory"], cfg.memory);
             if (j.contains("swarm")) load_swarm_config_json(j["swarm"], cfg.swarm);
             if (j.contains("channel_images")) load_channel_images_config_json(j["channel_images"], cfg.channel_images);
+            if (j.contains("channels")) load_channels_config_json(j["channels"], cfg.channels);
             if (j.contains("ios_simulator")) load_ios_simulator_config_json(j["ios_simulator"], cfg.ios_simulator);
             if (j.contains("project_instructions") && j["project_instructions"].is_object()) {
                 const auto& pj = j["project_instructions"];
@@ -1123,6 +1143,8 @@ static AppConfig load_config_from_path_once(
                         cfg.web_ui.confirm_message_edit = uij["confirm_message_edit"].get<bool>();
                     if (uij.contains("next_step_box") && uij["next_step_box"].is_boolean())
                         cfg.web_ui.next_step_box = uij["next_step_box"].get<bool>();
+                    if (uij.contains("show_thinking") && uij["show_thinking"].is_boolean())
+                        cfg.web_ui.show_thinking = uij["show_thinking"].get<bool>();
                     if (uij.contains("side_chat_retention") && uij["side_chat_retention"].is_string() &&
                         is_valid_web_ui_side_chat_retention(uij["side_chat_retention"].get<std::string>()))
                         cfg.web_ui.side_chat_retention = uij["side_chat_retention"].get<std::string>();
@@ -1132,6 +1154,20 @@ static AppConfig load_config_from_path_once(
                     if (uij.contains("code_theme") && uij["code_theme"].is_string() &&
                         is_valid_web_ui_code_theme(uij["code_theme"].get<std::string>()))
                         cfg.web_ui.code_theme = uij["code_theme"].get<std::string>();
+                    if (uij.contains("home_icon_hidden") && uij["home_icon_hidden"].is_boolean())
+                        cfg.web_ui.home_icon_hidden = uij["home_icon_hidden"].get<bool>();
+                    if (uij.contains("home_icon_size") && uij["home_icon_size"].is_number_integer() &&
+                        is_valid_web_ui_home_icon_size(uij["home_icon_size"].get<long long>()))
+                        cfg.web_ui.home_icon_size = uij["home_icon_size"].get<int>();
+                    if (uij.contains("home_icon_shape") && uij["home_icon_shape"].is_string() &&
+                        is_valid_web_ui_home_icon_shape(uij["home_icon_shape"].get<std::string>()))
+                        cfg.web_ui.home_icon_shape = uij["home_icon_shape"].get<std::string>();
+                    for (auto [key, target] : {std::pair{"home_title_no_workspace", &cfg.web_ui.home_title_no_workspace},
+                                               std::pair{"home_title_workspace", &cfg.web_ui.home_title_workspace}}) {
+                        if (uij.contains(key) && uij[key].is_string() &&
+                            is_valid_web_ui_home_title(uij[key].get<std::string>()))
+                            *target = uij[key].get<std::string>();
+                    }
                 }
             }
             if (j.contains("models_dev") && j["models_dev"].is_object()) {
@@ -2340,16 +2376,25 @@ nlohmann::json build_config_json(const AppConfig& cfg) {
             web_uij["confirm_message_edit"] = cfg.web_ui.confirm_message_edit;
         if (cfg.web_ui.next_step_box != web_ui_d.next_step_box)
             web_uij["next_step_box"] = cfg.web_ui.next_step_box;
+        if (cfg.web_ui.show_thinking != web_ui_d.show_thinking)
+            web_uij["show_thinking"] = cfg.web_ui.show_thinking;
         if (cfg.web_ui.side_chat_retention != web_ui_d.side_chat_retention)
             web_uij["side_chat_retention"] = cfg.web_ui.side_chat_retention;
         if (cfg.web_ui.weather_placement != web_ui_d.weather_placement)
             web_uij["weather_placement"] = cfg.web_ui.weather_placement;
         if (cfg.web_ui.code_theme != web_ui_d.code_theme) web_uij["code_theme"] = cfg.web_ui.code_theme;
+        if (!cfg.web_ui.home_title_no_workspace.empty())
+            web_uij["home_title_no_workspace"] = cfg.web_ui.home_title_no_workspace;
+        if (!cfg.web_ui.home_title_workspace.empty()) web_uij["home_title_workspace"] = cfg.web_ui.home_title_workspace;
+        if (cfg.web_ui.home_icon_hidden) web_uij["home_icon_hidden"] = true;
+        if (cfg.web_ui.home_icon_size != web_ui_d.home_icon_size) web_uij["home_icon_size"] = cfg.web_ui.home_icon_size;
+        if (cfg.web_ui.home_icon_shape != web_ui_d.home_icon_shape) web_uij["home_icon_shape"] = cfg.web_ui.home_icon_shape;
         if (!web_uij.empty()) j["web_ui"] = std::move(web_uij);
 
         if (auto memj = memory_config_to_json(cfg.memory); !memj.empty()) j["memory"] = std::move(memj);
         if (auto swj = swarm_config_to_json(cfg.swarm); !swj.empty()) j["swarm"] = std::move(swj);
         if (auto cij = channel_images_config_to_json(cfg.channel_images); !cij.empty()) j["channel_images"] = std::move(cij);
+        if (auto chj = channels_config_to_json(cfg.channels); !chj.empty()) j["channels"] = std::move(chj);
         if (auto ios = ios_simulator_config_to_json(cfg.ios_simulator); !ios.empty()) j["ios_simulator"] = std::move(ios);
 
         ProjectInstructionsConfig pi_d;

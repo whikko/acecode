@@ -9,6 +9,7 @@ import { createSideChatStream } from './sideChatStream.js';
 import { mcpScopeQuery } from './mcpServers.js';
 import { memoryEntryPath, memoryOverviewPath, memoryResetBody } from './memorySettings.js';
 import { cancelUserTurn, noteUserTurnStarted, pluginEffectQuery } from './pluginEffects.js';
+import { announceUserActivity } from './userActivity.js';
 
 export class ApiError extends Error {
   constructor(status, body) {
@@ -555,6 +556,7 @@ export function createApi(base = null) {
         : {};
       // 插件特效只在用户自己发起的回合结束时播放:发送前记下,失败撤销。
       noteUserTurnStarted(id);
+      announceUserActivity();
       return request(
         'POST',
         `/api/sessions/${encodeURIComponent(id)}/messages`,
@@ -570,26 +572,33 @@ export function createApi(base = null) {
     // (和可选的 restore_files)。受理后这条消息及之后的内容已移出对话。
     editLastUserMessage: (id, payload) => {
       noteUserTurnStarted(id);
+      announceUserActivity();
       return request('POST', `/api/sessions/${encodeURIComponent(id)}/messages/edit`, payload, base)
         .catch((error) => {
           cancelUserTurn(id);
           throw error;
         });
     },
-    retryLastUserMessage: (id, expectedUserMessageId) => request(
-      'POST',
-      `/api/sessions/${encodeURIComponent(id)}/messages/retry`,
-      { expected_user_message_id: expectedUserMessageId },
-      base,
-    ),
-    steerTurn:        (id, payload)  => request(
-      'POST',
-      `/api/sessions/${encodeURIComponent(id)}/turn/steer`,
-      payload && typeof payload === 'object' && !Array.isArray(payload)
-        ? payload
-        : { text: payload },
-      base,
-    ),
+    retryLastUserMessage: (id, expectedUserMessageId) => {
+      announceUserActivity();
+      return request(
+        'POST',
+        `/api/sessions/${encodeURIComponent(id)}/messages/retry`,
+        { expected_user_message_id: expectedUserMessageId },
+        base,
+      );
+    },
+    steerTurn:        (id, payload)  => {
+      announceUserActivity();
+      return request(
+        'POST',
+        `/api/sessions/${encodeURIComponent(id)}/turn/steer`,
+        payload && typeof payload === 'object' && !Array.isArray(payload)
+          ? payload
+          : { text: payload },
+        base,
+      );
+    },
     // 已插进当前回合、模型还没读到的插话:「立即发送」(提成优先回合并打断)与「撤回」。
     // 模型已读到 / 已随回合结束丢弃 → 409 STEER_NOT_PENDING。
     sendSteerNow:     (id, clientMessageId, expectedTurnId) => request(
@@ -820,12 +829,20 @@ export function createApi(base = null) {
     readThemeExport: (jobId, options = {}) => request('GET', `/api/themes/exports/${encodeURIComponent(jobId)}/download`, undefined, base, { responseType: 'blob', signal: options.signal }),
     deleteTheme: (id) => request('DELETE', `/api/themes/${encodeURIComponent(id)}`, undefined, base),
     setUiPreferences: (prefs)        => request('PUT',    '/api/config/ui-preferences', prefs, base),
+    // 设置 > 外观 > 首页的背景 / 图标图片(lib/homeAppearance.js);kind = background | icon。
+    getHomeAppearance: () => request('GET', '/api/config/home-appearance', undefined, base),
+    readHomeAppearanceImage: (kind, version = '') => request('GET', `/api/config/home-appearance/${encodeURIComponent(kind)}${version ? `?version=${encodeURIComponent(version)}` : ''}`, undefined, base, { responseType: 'blob' }),
+    uploadHomeAppearanceImage: (kind, file) => request('PUT', `/api/config/home-appearance/${encodeURIComponent(kind)}`, file, base, { rawBody: true, contentType: file?.type || 'application/octet-stream' }),
+    deleteHomeAppearanceImage: (kind) => request('DELETE', `/api/config/home-appearance/${encodeURIComponent(kind)}`, undefined, base),
     getUiLocale: ()                  => request('GET',    '/api/config/ui-locale', undefined, base),
     setUiLocale: (locale)            => request('PUT',    '/api/config/ui-locale', { locale }, base),
     getDesktopOnboarding: ()         => request('GET',    '/api/ui/onboarding/desktop', undefined, base),
     getSidebarExtensions: () => request('GET', '/api/ui/desktop/sidebar-extensions', undefined, base),
     setSidebarExtensions: (prefs, { ifAbsent = false } = {}) => request(
       'PUT', '/api/ui/desktop/sidebar-extensions' + (ifAbsent ? '?if_absent=1' : ''), prefs, base, { keepalive: true }),
+    getSidebarSort: () => request('GET', '/api/ui/desktop/sidebar-sort', undefined, base),
+    setSidebarSort: (prefs, { ifAbsent = false } = {}) => request(
+      'PUT', '/api/ui/desktop/sidebar-sort' + (ifAbsent ? '?if_absent=1' : ''), prefs, base, { keepalive: true }),
     dismissDesktopOnboarding: ()     => request('POST',   '/api/ui/onboarding/desktop/dismiss', undefined, base),
     getConfigRecoveryNotice: ()      => request('GET',    '/api/config/recovery-notice', undefined, base),
     acknowledgeConfigRecoveryNotice: () => request(
@@ -878,7 +895,7 @@ export function createApi(base = null) {
     refreshHomeIntentPrompts: (force = false, opts = {}) => request('POST', '/api/home/intent-prompts', { force }, base, { timeoutMs: 110000, ...opts }),
     getSummaryGeneration: ()         => request('GET', '/api/config/summary-generation', undefined, base),
     setSummaryGeneration: (config)   => request('PUT', '/api/config/summary-generation', config, base, { keepalive: true }),
-    // 自动模式（试验）的裁决模型:{model_name},空串 = 跟随会话当前模型。
+    // 自动模式的裁决模型:{model_name},空串 = 跟随会话当前模型。
     getAutoReview: ()                => request('GET', '/api/config/auto-review', undefined, base),
     setAutoReview: (config)          => request('PUT', '/api/config/auto-review', config, base, { keepalive: true }),
     setImageGeneration: (config)     => request('PUT', '/api/config/image-generation', config, base, { keepalive: true }),
@@ -957,6 +974,8 @@ export function createApi(base = null) {
     getMigrationJob: (jobId)         => request('GET', `/api/migration/jobs/${encodeURIComponent(jobId)}`, undefined, base),
     // 消息通道(Settings > 集成 > 消息通道,openspec add-desktop-im-channels)。只接受本机直连。
     getChannels: ()                  => request('GET', '/api/channels', undefined, base),
+    // 所有通道共用的设置({ verbose }),与 IM 里的 /verbose 是同一份。
+    setChannelsSettings: (settings)  => request('PUT', '/api/channels/settings', settings, base),
     setChannelEnabled: (platform, enabled) =>
       request('POST', `/api/channels/${encodeURIComponent(platform)}/enabled`, { enabled }, base),
     // 保存前联网校验(QQ 换取令牌 / Telegram getMe),给足时间。

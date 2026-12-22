@@ -4,6 +4,7 @@
 
 #include "config/config.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -626,6 +627,28 @@ TEST(ConfigWebUiPreferencesComposer, NextStepBoxRoundTrips) {
     std::filesystem::remove(path, ec);
 }
 
+// 场景:设置 > 常规 > 对话「展示思考过程」存在 config.json 的 web_ui.show_thinking。
+// 期望:默认关(加开关之前对话区从不显示思考);类型不对按关加载,不能因为写坏的值意外打开;
+// 打开后写盘并能读回,改回关后这个键不落盘(省略默认值)。
+TEST(ConfigWebUiPreferencesComposer, ShowThinkingRoundTrips) {
+    EXPECT_FALSE(WebUiPreferencesConfig{}.show_thinking);
+    const auto path = temp_config_path("show-thinking");
+    write_json(path, {{"web_ui", {{"font_size", "large"}, {"show_thinking", "yes"}}}});
+    EXPECT_FALSE(load_config_from_path(path.string()).web_ui.show_thinking);
+    AppConfig cfg;
+    cfg.web_ui.show_thinking = true;
+    save_config(cfg, path.string());
+    EXPECT_TRUE(load_config_from_path(path.string()).web_ui.show_thinking);
+    cfg.web_ui.show_thinking = false;
+    save_config(cfg, path.string());
+    {
+        std::ifstream input(path);
+        EXPECT_FALSE(nlohmann::json::parse(input).contains("web_ui"));
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 // 场景:设置 > 常规 > 输入框「生成首页任务建议」存在 config.json 的 web_ui.home_intent_prompts。
 // 期望:默认开(与加开关之前一致);旧配置没有这个键或类型不对按开加载;关掉后写盘并能读回,
 // 改回开后这个键不落盘。
@@ -696,6 +719,124 @@ TEST(ConfigWebUiPreferencesSideChat, NonDefaultRetentionRoundTripsAndDefaultIsOm
         std::ifstream input(path);
         EXPECT_FALSE(nlohmann::json::parse(input).contains("web_ui"));
     }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+// 场景:设置 > 外观 > 首页「标题」的两段文字(web_ui.home_title_no_workspace / home_title_workspace)。
+// 期望:默认空串(= 内置的「我们该做什么？」两句,随界面语言翻译)且不落盘;写进去的中文能原样读回;
+// 校验只放行 UTF-8、无控制字符、不超过 100 个字符(按码点数,不按字节),所以 100 个汉字可以、101 个不行;
+// 配置文件里带换行或超长的值整项按空串加载,不影响同段的其它外观设置。
+TEST(ConfigWebUiPreferencesHomeTitle, EmptyByDefaultAndRoundTripsCustomText) {
+    EXPECT_TRUE(WebUiPreferencesConfig{}.home_title_no_workspace.empty());
+    EXPECT_TRUE(WebUiPreferencesConfig{}.home_title_workspace.empty());
+
+    std::string hundred_han;
+    for (int i = 0; i < 100; ++i) hundred_han += "\xe5\xa5\xbd";
+    EXPECT_TRUE(is_valid_web_ui_home_title(""));
+    EXPECT_TRUE(is_valid_web_ui_home_title(hundred_han));
+    EXPECT_FALSE(is_valid_web_ui_home_title(hundred_han + "\xe5\xa5\xbd"));
+    EXPECT_FALSE(is_valid_web_ui_home_title("line\nbreak"));
+    EXPECT_FALSE(is_valid_web_ui_home_title("tab\there"));
+    EXPECT_FALSE(is_valid_web_ui_home_title(std::string("bad\xff")));
+
+    const auto path = temp_config_path("home-title");
+    AppConfig cfg;
+    cfg.web_ui.home_title_no_workspace = "\xe4\xbb\x8a\xe5\xa4\xa9\xe5\x81\x9a\xe4\xbb\x80\xe4\xb9\x88";
+    cfg.web_ui.home_title_workspace = "{workspace} \xe9\x87\x8c\xe5\x81\x9a\xe4\xbb\x80\xe4\xb9\x88";
+    save_config(cfg, path.string());
+    auto loaded = load_config_from_path(path.string());
+    EXPECT_EQ(loaded.web_ui.home_title_no_workspace, cfg.web_ui.home_title_no_workspace);
+    EXPECT_EQ(loaded.web_ui.home_title_workspace, cfg.web_ui.home_title_workspace);
+
+    cfg.web_ui.home_title_no_workspace.clear();
+    cfg.web_ui.home_title_workspace.clear();
+    save_config(cfg, path.string());
+    {
+        std::ifstream input(path);
+        EXPECT_FALSE(nlohmann::json::parse(input).contains("web_ui"));
+    }
+    write_json(path, {{"web_ui", {{"font_size", "large"},
+                                  {"home_title_no_workspace", "a\nb"},
+                                  {"home_title_workspace", hundred_han + "x"}}}});
+    loaded = load_config_from_path(path.string());
+    EXPECT_TRUE(loaded.web_ui.home_title_no_workspace.empty());
+    EXPECT_TRUE(loaded.web_ui.home_title_workspace.empty());
+    EXPECT_EQ(loaded.web_ui.font_size, "large");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+// 场景:设置 > 外观 > 首页「图标」选了「无」(web_ui.home_icon_hidden),首页标题上方不画图标。
+// 期望:默认 false 且不落盘;true 写进去能读回;值不是布尔时按 false 加载,不影响同段的其它外观设置。
+TEST(ConfigWebUiPreferencesHomeIcon, HiddenFlagDefaultsOffAndRoundTrips) {
+    EXPECT_FALSE(WebUiPreferencesConfig{}.home_icon_hidden);
+    const auto path = temp_config_path("home-icon");
+    AppConfig cfg;
+    cfg.web_ui.home_icon_hidden = true;
+    save_config(cfg, path.string());
+    {
+        std::ifstream input(path);
+        EXPECT_EQ(nlohmann::json::parse(input)["web_ui"]["home_icon_hidden"], true);
+    }
+    EXPECT_TRUE(load_config_from_path(path.string()).web_ui.home_icon_hidden);
+    cfg.web_ui.home_icon_hidden = false;
+    save_config(cfg, path.string());
+    {
+        std::ifstream input(path);
+        EXPECT_FALSE(nlohmann::json::parse(input).contains("web_ui"));
+    }
+    write_json(path, {{"web_ui", {{"font_size", "large"}, {"home_icon_hidden", "yes"}}}});
+    const auto loaded = load_config_from_path(path.string());
+    EXPECT_FALSE(loaded.web_ui.home_icon_hidden);
+    EXPECT_EQ(loaded.web_ui.font_size, "large");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+// 场景:设置 > 外观 > 首页「图标」选了自己的图,把尺寸改成 96px、裁切改成圆形(web_ui.home_icon_size /
+// home_icon_shape)。
+// 期望:默认 48 / fit 且不落盘;改过的值写进去能读回;尺寸越界(23、161)、是小数或字符串、形状不认识时
+// 按默认加载,不影响同段的其它外观设置;validate_config 对越界值报错。
+TEST(ConfigWebUiPreferencesHomeIcon, SizeAndShapeDefaultAndRoundTrip) {
+    EXPECT_EQ(WebUiPreferencesConfig{}.home_icon_size, 48);
+    EXPECT_EQ(WebUiPreferencesConfig{}.home_icon_shape, "fit");
+    const auto path = temp_config_path("home-icon-style");
+    AppConfig cfg;
+    save_config(cfg, path.string());
+    {
+        std::ifstream input(path);
+        EXPECT_FALSE(nlohmann::json::parse(input).contains("web_ui"));
+    }
+    cfg.web_ui.home_icon_size = 96;
+    cfg.web_ui.home_icon_shape = "circle";
+    save_config(cfg, path.string());
+    {
+        std::ifstream input(path);
+        const auto saved = nlohmann::json::parse(input)["web_ui"];
+        EXPECT_EQ(saved["home_icon_size"], 96);
+        EXPECT_EQ(saved["home_icon_shape"], "circle");
+    }
+    auto loaded = load_config_from_path(path.string());
+    EXPECT_EQ(loaded.web_ui.home_icon_size, 96);
+    EXPECT_EQ(loaded.web_ui.home_icon_shape, "circle");
+    for (const auto& bad_size : {nlohmann::json(23), nlohmann::json(161), nlohmann::json(64.5), nlohmann::json("64")}) {
+        write_json(path, {{"web_ui", {{"font_size", "large"}, {"home_icon_size", bad_size}, {"home_icon_shape", "star"}}}});
+        loaded = load_config_from_path(path.string());
+        EXPECT_EQ(loaded.web_ui.home_icon_size, 48) << bad_size.dump();
+        EXPECT_EQ(loaded.web_ui.home_icon_shape, "fit");
+        EXPECT_EQ(loaded.web_ui.font_size, "large");
+    }
+    AppConfig invalid;
+    invalid.web_ui.home_icon_size = 200;
+    invalid.web_ui.home_icon_shape = "star";
+    const auto errors = validate_config(invalid);
+    EXPECT_NE(std::find_if(errors.begin(), errors.end(), [](const std::string& e) {
+        return e.find("home_icon_size") != std::string::npos;
+    }), errors.end());
+    EXPECT_NE(std::find_if(errors.begin(), errors.end(), [](const std::string& e) {
+        return e.find("home_icon_shape") != std::string::npos;
+    }), errors.end());
     std::error_code ec;
     std::filesystem::remove(path, ec);
 }

@@ -12,6 +12,8 @@ import {
   loopStatusDot,
   loopSessionCleanupLabel,
   loopFormForTemplate,
+  loopModelLabel,
+  loopModelOptions,
   setLoopSessionCleanup,
   validateLoopForm,
 } from './loops.js';
@@ -167,3 +169,39 @@ assert.equal(edited.keepRecentSessions, 3);
 assert.equal(loopSessionCleanupLabel({ auto_archive_old_sessions: true, keep_recent_sessions: 7 }), '自动归档旧通知（保留 7 个）');
 assert.equal(loopSessionCleanupLabel({ auto_delete_old_sessions: true }), '自动删除旧通知（保留 3 个）');
 assert.equal(loopSessionCleanupLabel({}), '');
+
+// 登录账号的模型:下拉框和任务卡片显示成 Aurora 这类名字,本地保存的模型照原名。
+// 回归:以前定时任务页只取本地保存的模型,只用账号登录的用户看到「暂无可用模型」,建不了任务。
+assert.equal(loopModelLabel('(acecode:42) aurora'), 'Aurora');
+assert.equal(loopModelLabel('(acecode:42) gpt-6-luna'), 'gpt-6-luna');
+assert.equal(loopModelLabel('model-a'), 'model-a');
+const accountModels = [
+  { name: 'model-a' },
+  { name: '(acecode:42) aurora', managed: true },
+  { name: '(acecode:42) aurora', managed: true },
+  { name: '' },
+];
+assert.deepEqual(loopModelOptions(accountModels, 'model-a'), [
+  { value: 'model-a', label: 'model-a' },
+  { value: '(acecode:42) aurora', label: 'Aurora' },
+]);
+// 编辑任务时它的模型不在列表里(账号模型还没同步过来、换了账号、模型被删):仍排在最前保留,
+// 否则下拉框显示成第一个模型,用户一保存就悄悄换了模型。
+assert.deepEqual(loopModelOptions(accountModels, '(acecode:7) moonlight')[0],
+  { value: '(acecode:7) moonlight', label: 'Moonlight' });
+assert.deepEqual(loopModelOptions(null, ''), []);
+// 定时任务页要带 session_models 取模型列表,账号模型才会一起返回。
+assert.match(loopPageSource, /api\.listModels\(true\)/);
+assert.doesNotMatch(loopPageSource, /api\.listModels\(\)/);
+// 账号模型暂时不可用:本次失败、任务不停用,文案不能说「已停用」。
+assert.equal(loopRunPresentation({ status: 'failed', reason: 'account_model_unavailable' }).reason,
+  '登录账号的模型暂不可用，本次未运行');
+
+// 错过后补跑:新建表单默认勾选并随载荷提交;编辑老任务(没有这个字段)回填为勾选,
+// 服务端明确关掉的回填为不勾。表单里要有这个勾选。
+assert.equal(defaults.catchUpMissed, true);
+assert.equal(buildLoopPayload(form, []).catch_up_missed, true);
+assert.equal(buildLoopPayload({ ...form, catchUpMissed: false }, []).catch_up_missed, false);
+assert.equal(formFromLoop({ name: 'Old', prompt: 'p', model_name: 'model-a', schedule: { kind: 'once', once_at_ms: 1 } }).catchUpMissed, true);
+assert.equal(formFromLoop({ name: 'Off', prompt: 'p', model_name: 'model-a', catch_up_missed: false, schedule: { kind: 'once', once_at_ms: 1 } }).catchUpMissed, false);
+assert.match(loopPageSource, /错过后补跑/);

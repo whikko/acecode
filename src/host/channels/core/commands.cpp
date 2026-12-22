@@ -62,6 +62,7 @@ constexpr CommandSpec kCommands[] = {
     {CommandKind::More, "/more", "/mr"},
     {CommandKind::RefList, "@ref", "@r /ref"},
     {CommandKind::History, "/history", "/hi"},
+    {CommandKind::Verbose, "/verbose", "/v"},
 };
 
 bool matches_alias(const char* aliases, const std::string& name) {
@@ -113,7 +114,7 @@ void validate(Command& command) {
                 auto mode = parse_permission_mode_name(argument);
                 if (!mode) mode = parse_permission_mode_name(lower(argument));
                 if (!mode || *mode == PermissionMode::Plan)
-                    command.error = "用法:/mode [default|auto|auto-review|yolo](简写 /pm)。分别为默认权限、自动模式、自动模式（试验）、完全访问权限。";
+                    command.error = "用法:/mode [default|auto|yolo](简写 /pm)。分别为默认权限、自动模式、完全访问权限。";
                 else
                     command.argument = permission_mode_name(*mode);
             }
@@ -146,6 +147,11 @@ void validate(Command& command) {
                 command.error = "用法:/swarm [star|mesh|off](简写 /sw)。不带参数查看当前蜂群模式。";
             break;
         }
+        case CommandKind::Verbose:
+            command.argument = lower(argument);
+            if (!command.argument.empty() && command.argument != "on" && command.argument != "off")
+                command.error = "用法:/verbose [on|off](简写 /v)。on 每一步都发,off 只发最后一条。";
+            break;
         case CommandKind::More:
             if (!argument.empty() && (!all_digits(argument) || argument.size() > 4))
                 command.error = "用法:/more [页码](简写 /mr)。不带页码时看下一页。";
@@ -190,12 +196,13 @@ constexpr MenuSpec kMenu[] = {
     {CommandKind::Swarm, "执行", "[star|mesh|off]", "查看或切换蜂群模式", ""},
     {CommandKind::Skills, "执行", "[关键词|页码]", "列出可用技能,发送 /技能名 使用", ""},
     {CommandKind::Model, "设置", "[名称]", "查看或切换模型", ""},
-    {CommandKind::Mode, "设置", "[default|auto|auto-review|yolo]", "查看或切换权限模式", ""},
+    {CommandKind::Mode, "设置", "[default|auto|yolo]", "查看或切换权限模式", ""},
     {CommandKind::Yolo, "设置", "", "切换到完全访问权限", ""},
     {CommandKind::Effort, "设置", "[档位|default]", "查看或切换思考深度", ""},
     {CommandKind::Sandbox, "设置", "[on|off]", "查看或开关命令沙盒", ""},
     {CommandKind::Memory, "设置", "[list|view|forget|flush|on|off]", "管理记忆", ""},
     {CommandKind::Lsp, "设置", "", "语言服务器状态", ""},
+    {CommandKind::Verbose, "设置", "[on|off]", "每一步的回复都发,或只发最后一条", ""},
     {CommandKind::Approve, "确认", "<编号>", "允许权限请求(仅这一次)",
      "/approve(/a) <编号>、/deny(/d) <编号> 处理权限请求"},
     {CommandKind::Deny, "确认", "<编号>", "拒绝权限请求", "-"},
@@ -326,7 +333,7 @@ std::string help(bool owner) {
 }
 
 std::string help_owner_note() {
-    return "(你只能在自己创建的会话之间切换和引用。只有机主可以查询或指定工作区、管理记忆。)";
+    return "(你只能在自己创建的会话之间切换和引用。只有机主可以查询或指定工作区、管理记忆、使用 /verbose。)";
 }
 
 std::string pairing_notice() {

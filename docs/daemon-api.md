@@ -440,11 +440,16 @@ download when nothing changed.
 | POST | `/api/grok/auth/device/poll` | poll one xAI device-flow tick |
 | GET | `/api/ui/onboarding/desktop` | read Desktop guided-tour status |
 | GET / PUT | `/api/ui/desktop/sidebar-extensions` | read or update Desktop sidebar extension order and pins |
+| GET / PUT | `/api/ui/desktop/sidebar-sort` | read or update Desktop sidebar section sort modes |
 | POST | `/api/ui/onboarding/desktop/dismiss` | dismiss the current Desktop guided-tour version |
 | GET | `/api/config/ui-preferences` | read UI preferences |
 | GET | `/api/config/desktop-multi-instance` | read global desktop multi-instance preference |
 | PUT | `/api/config/desktop-multi-instance` | save global desktop multi-instance preference |
 | PUT | `/api/config/ui-preferences` | write UI preferences |
+| GET | `/api/config/home-appearance` | versions of the custom home background and icon pictures |
+| GET | `/api/config/home-appearance/<kind>` | the custom home `background` or `icon` picture |
+| PUT | `/api/config/home-appearance/<kind>` | replace that picture with the raw image body |
+| DELETE | `/api/config/home-appearance/<kind>` | remove that picture (back to following the theme) |
 | GET | `/api/themes` | built-in and dynamic workshop catalogues plus installed local AI themes |
 | GET | `/api/themes/workshop/<key>/thumbnail` | authenticated proxy for a public workshop PNG thumbnail |
 | POST | `/api/themes/first-run` | legacy compatibility: durably claim the one-time National Day startup attempt |
@@ -478,8 +483,8 @@ download when nothing changed.
 | POST | `/api/config/computer-use/permissions` | explicitly request one macOS system permission |
 | GET | `/api/config/summary-generation` | read summary-model override and available models |
 | PUT | `/api/config/summary-generation` | save summary-model override for automatic session titles |
-| GET | `/api/config/auto-review` | read the reviewer model for Auto (experimental) mode |
-| PUT | `/api/config/auto-review` | save the reviewer model for Auto (experimental) mode |
+| GET | `/api/config/auto-review` | read the reviewer model for Auto mode |
+| PUT | `/api/config/auto-review` | save the reviewer model for Auto mode |
 | PUT | `/api/config/image-generation` | save image generation settings and refresh the tool |
 | POST | `/api/config/image-generation/test` | explicitly generate one standard-quality test image |
 | GET | `/api/config/memory` | read memory settings (use memory, memory summarization, summary model) |
@@ -551,6 +556,7 @@ download when nothing changed.
 | POST | `/api/pty/:id/title` | set PTY title |
 | PUT | `/api/console/config` | write console shell config |
 | GET | `/api/channels` | IM channel snapshots (QQ, WeChat, Feishu, DingTalk, Telegram, Discord, LINE); local clients only |
+| PUT | `/api/channels/settings` | settings shared by all channels (`verbose`) |
 | POST | `/api/channels/:platform/enabled` | connect or disconnect a channel immediately |
 | PUT | `/api/channels/:platform/credentials` | validate, then save channel credentials |
 | POST / DELETE | `/api/channels/:platform/bind` | start or cancel scan-to-configure (QQ, WeChat) |
@@ -703,6 +709,11 @@ When a workspace order has been saved, visible workspaces follow that order;
 new workspaces are appended. Hidden workspaces retain their saved positions
 without appearing in this response. The same order is used by the Desktop
 workspace bridge and survives daemon restarts and loopback port changes.
+
+An entry carries `active_updated_at` (ISO 8601) when the daemon has tasks of that
+workspace loaded: the newest update among them, including scheduled runs and IM
+channel sessions that no client subscribes to. It is read from memory only;
+`updated_at` in `session_status_snapshot` covers tasks that are not loaded.
 
 ### `PUT /api/workspaces/order`
 
@@ -2738,10 +2749,11 @@ Body:
 {"mode":"yolo"}
 ```
 
-Canonical modes are `default`, `auto`, `auto-review`, `plan`, and `yolo`
-(`auto-review` is the experimental mode in which a reviewer model decides calls
-that would otherwise prompt; see [auto-review-mode.md](auto-review-mode.md)). Legacy inputs
-`accept-edits` and `acceptEdits` normalize to `auto` in configuration, persisted
+Canonical modes are `default`, `auto`, `plan`, and `yolo`.
+With an active and available session sandbox, `auto` adds [AI review](auto-review-mode.md)
+for eligible requests that would otherwise require approval. With the sandbox
+disabled or unavailable, `auto` keeps its original policy without AI review.
+Legacy inputs `auto-review`, `accept-edits` and `acceptEdits` normalize to `auto` in configuration, persisted
 session metadata, and responses. Switching to
 `yolo` also resolves any open permission prompt with allow. Returns the same
 shape as `GET`.
@@ -4105,6 +4117,15 @@ cache and media charges. Managed profile names are opaque account-scoped
 session identifiers. They are valid for session creation and switching only.
 Keep the unqualified endpoint for editable profiles and saved defaults.
 
+Managed GPT chat models include `vision` and `reasoning` in `capabilities`.
+The desktop catalog can return `vision: false` for unknown image support, so
+ACECode enables image input for these models even in that case. A valid
+`reasoning.supported_efforts` list and its optional default take precedence.
+Without a usable declaration, the session picker offers `low`, `medium`,
+`high`, and `xhigh`, plus `max` for GPT 5.6 and later and Daybreak aliases.
+The fallback leaves the effort unset until the user chooses one. This policy
+does not apply to saved profiles, manual discovery or GPT Image models.
+
 返回所有运行时已启用的模型配置。该路由要求通过 Web 认证，响应包含 `api_key`
 原值和 `has_api_key` 布尔值，供编辑表单默认遮罩回填；调用方必须把整个响应视为
 敏感数据，日志与错误消息仍不得包含密钥。高级字段有值时会原样返回，包括
@@ -4635,6 +4656,12 @@ PUT 接收完整布局，例如 `{"order":["skills","models","mcp","experts"],"p
 两个数组各允许最多 64 个 ID，每个 ID 为 1–64 字节的字符串。`pinned: []` 表示取消全部固定项。
 首次导入旧缓存时使用 `?if_absent=1`，已有有效布局优先。PUT 返回最终保存的布局，数据格式错误返回 400，写入失败返回 500。
 
+### `GET /api/ui/desktop/sidebar-sort` 和 `PUT /api/ui/desktop/sidebar-sort`
+
+侧栏「工作区」和「任务」的排序方式，认证、存储、`?if_absent=1` 与错误码同上。
+数据为 `{"workspaces":"recent","tasks":"manual"}`，两个字段都必填，取值 `recent` / `name` / `manual`。
+`recent` 和 `name` 只是界面的显示顺序，不改动 `PUT /api/workspaces/order` 和 `session-sidebar` 保存的手动顺序。
+
 ### `GET /api/ui/onboarding/desktop`
 
 Returns the backend-owned Desktop guided-tour version and whether that version
@@ -4692,8 +4719,14 @@ Returns:
   "busy_send_mode": "steer",
   "confirm_message_edit": true,
   "next_step_box": true,
+  "show_thinking": false,
   "side_chat_retention": "30m",
-  "code_theme": "auto"
+  "code_theme": "auto",
+  "home_title_no_workspace": "",
+  "home_title_workspace": "",
+  "home_icon_hidden": false,
+  "home_icon_size": 48,
+  "home_icon_shape": "fit"
 }
 ```
 
@@ -4752,6 +4785,14 @@ ignored the section) stays as plain text in the completion summary. The TUI and
 headless runs have no box and ignore it. Persisted, rejected with `400` when not
 a boolean, not part of the Desktop appearance bootstrap.
 
+`show_thinking` (boolean, default `false`) is the row "展示思考过程" under
+Settings > General > 对话. On, the client draws the model's reasoning
+(`reasoning_content` on assistant messages, live `reasoning` events) as one
+collapsible block per turn, right after the user message; a turn without
+reasoning text draws nothing. Display only: requests, the stored transcript and
+what the model is sent do not change. Persisted, rejected with `400` when not a
+boolean, not part of the Desktop appearance bootstrap.
+
 `home_intent_prompts` (boolean, default `true`) is the composer row "生成首页任务建议"
 under Settings > General. Off, the client stops requesting home task cards and
 shows the fixed ones, and `POST /api/home/intent-prompts` returns the cached
@@ -4775,6 +4816,35 @@ own code colors and ignore it. It is persisted, included in the Desktop
 appearance bootstrap, and any other value is rejected with `400`; a config
 file without the key or holding an unknown value loads as `auto`.
 
+`home_title_no_workspace` and `home_title_workspace` are the two sentences of the
+row "标题" under Settings > Appearance > 首页: the new-task page's heading without
+and with a selected workspace. Empty (the default, not written to config.json)
+keeps the built-in, translated sentence; the client shows a custom one verbatim
+and replaces every `{workspace}` in the second with the project name. Each is at
+most 100 code points of UTF-8 without control characters; anything else is
+rejected with `400`, and a config file holding such a value loads it as empty.
+Both are persisted and included in the Desktop appearance bootstrap, so the first
+frame of the home page already has the custom heading. The background and icon
+of the same group are pictures, not preferences: see
+[`/api/config/home-appearance`](#apiconfighome-appearance).
+
+`home_icon_hidden` (boolean, default `false`) is the icon row's third choice
+"无": the home page draws no icon above the heading, neither the theme's logo
+nor a custom picture (choosing it also deletes a custom one). Persisted
+(omitted from config.json while `false`), included in the Desktop appearance
+bootstrap, rejected with `400` when not a boolean.
+
+`home_icon_size` (integer CSS pixels, `24`-`160`, default `48`) and
+`home_icon_shape` (`fit` | `rect` | `rounded` | `circle`, default `fit`) style a
+custom icon picture only; the theme's own logo ignores them. `fit` shows the
+whole picture inside the square (the behaviour before these settings existed);
+the other three fill the square and cut what sticks out into a square, a
+rounded square or a circle. Both are persisted (omitted from config.json while
+at their defaults) and included in the Desktop appearance bootstrap. A size that
+is not an integer in range, or an unknown shape, is rejected with `400` and the
+whole request changes nothing; a config file holding such a value loads the
+default.
+
 ### `PUT /api/config/ui-preferences`
 
 Body:
@@ -4795,6 +4865,39 @@ returns `409` with `error:"THEME_NOT_INSTALLED"` without changing any preference
 EVA uses its package's fixed light palette. The stored `theme` preference is
 preserved for switching back to an ordinary theme; OS color-scheme changes
 cannot override EVA. Its background image is used only on the new-task home.
+
+### `/api/config/home-appearance`
+
+The rows "背景" and "图标" under Settings > Appearance > 首页: a picture of the
+user's own that replaces the theme's home wallpaper, or the logo above the home
+heading. Having a picture means custom; deleting it means following the theme
+again. The pictures are files in `home-appearance/` next to `config.json`
+(shared by every workspace daemon), named `<kind>-<first 16 hex of SHA-256>.<ext>`;
+they are never part of the UI preferences, so a full preferences snapshot can
+neither carry nor overwrite them. `<kind>` is `background` or `icon`; any other
+returns `404`.
+
+- `GET /api/config/home-appearance` returns
+  `{"background": {"version": "<16 hex>", "type": "image/png"} | null, "icon": … | null}`.
+  The version changes whenever the picture does.
+- `GET /api/config/home-appearance/<kind>` returns the picture with its image
+  `Content-Type`, `X-Content-Type-Options: nosniff` and `Cache-Control: private, no-store`,
+  or `404` when there is none. The client reads it as a blob and uses an object
+  URL, like theme wallpapers, so remote clients send their token.
+- `PUT /api/config/home-appearance/<kind>` takes the raw image as the body. Only
+  PNG, JPEG, GIF and WebP are accepted, recognised by their leading bytes (the
+  declared `Content-Type` is ignored; SVG is refused) → otherwise `415
+  UNSUPPORTED_IMAGE`. The limit is 16 MiB for `background` and 4 MiB for `icon` →
+  `413 IMAGE_TOO_LARGE` with `max_bytes`. The new file is written before the old
+  one is removed; the response is the same object as the GET above. Refused
+  during a data directory migration like other writes.
+- `DELETE /api/config/home-appearance/<kind>` removes the picture (succeeds when
+  there was none) and returns the same object.
+
+On the home page a custom background is laid only below the title bar; the
+shell then carries `data-home-background="custom"` instead of
+`data-home-wallpaper`, so the theme's wallpaper, title-bar extension and white
+window buttons all stay off.
 
 ### Downloadable themes
 
@@ -5227,7 +5330,7 @@ Disabling retains `model_name` and restores
 the previous title-resolution behavior, including the legacy override. This
 setting does not change the conversation model or disable automatic titles.
 
-### Auto (experimental) reviewer settings
+### Auto mode reviewer settings
 
 `GET /api/config/auto-review` returns `model_name` (a saved model name, or an
 empty string meaning "use the session's current model"), `configured` (whether
@@ -5764,7 +5867,7 @@ is one of `command` (bash), `file` (file_write / file_edit / apply_patch),
 denied; `target` is the denied path) or `rule` (remembered rules and session
 grants). `decision` is `allow`, `allow_session`, `allow_scoped`,
 `allow_remember`, `deny`, `forbidden` or `blocked`; `source` on each entry is
-`auto`, `rule`, `session`, `user`, `hook`, `headless`, `goal`, `sandbox` or
+`auto`, `classifier`, `rule`, `session`, `user`, `hook`, `headless`, `goal`, `sandbox` or
 `none`. `q` is a substring match on target / reason / tool, `limit` is 1..500
 (default 100), `before_id` continues from a previous page. Entries look like:
 
@@ -5820,7 +5923,7 @@ a settings toggle nor an HTTP 400/401 model response executes them.
 Returns the permission mode used by newly-created sessions:
 
 ```json
-{"mode":"accept-edits","description":"Auto-allow file edits, prompt for bash"}
+{"mode":"auto","description":"Auto-run edits and sandboxed commands. AI reviews pending actions when the sandbox is active."}
 ```
 
 ### `PUT /api/config/default-permission-mode`
@@ -5828,10 +5931,11 @@ Returns the permission mode used by newly-created sessions:
 Body:
 
 ```json
-{"mode":"accept-edits"}
+{"mode":"auto"}
 ```
 
 Persists the default and updates the in-memory session registry default.
+The legacy values `auto-review`, `accept-edits` and `acceptEdits` are saved and returned as `auto`.
 
 ### `GET /api/config/upgrade`
 
@@ -6837,7 +6941,7 @@ Optional fields only appear when the corresponding choice is available:
   sandbox, `default.sandboxed.rules` otherwise). It is absent for interpreters,
   `rm`, `sudo`, and other banned prefixes.
 
-- `auto_review` (`{why, reason}`) appears when Auto (experimental) mode falls
+- `auto_review` (`{why, reason}`) appears when Auto mode falls
   back to a prompt. `why` is `denial_limit` (the reviewer blocked this call after
   the block limit was reached; `reason` is the reviewer's sentence) or
   `no_verdict` (the review request failed, timed out or could not be read;
@@ -6848,7 +6952,7 @@ Optional fields only appear when the corresponding choice is available:
 Clients that send `allow_scoped` or `allow_remember` for a request that did not
 offer them are treated as `allow` and `allow_session` respectively.
 
-In Auto (experimental) mode a call the reviewer blocks is not prompted. Its tool
+In Auto mode the reviewer can block a call before prompting the user. Its tool
 result fails with `metadata.auto_review`: `{blocked: true, reason, stage}` for a
 block (`stage` is `review_stage1` or `review_stage2`, `locked: true` is added when
 the block limit was reached with nobody to ask), `{locked: true}` for a call
@@ -6978,6 +7082,7 @@ Workspace status snapshot:
         "session_id": "sid",
         "workspace_hash": "abc123",
         "cwd": "C:/repo",
+        "updated_at": "2026-07-04T08:00:00Z",
         "state": "read",
         "attention_state": "read",
         "read_state": "read",
@@ -6990,6 +7095,10 @@ Workspace status snapshot:
   }
 }
 ```
+
+`updated_at` is the session's own last update time (the value session lists show)
+and appears only in snapshots. `timestamp_ms` is the attention record's time and
+also moves when a session is marked read or unread; do not sort by it.
 
 Attention payloads, session lists and snapshots also include `manual_unread`
 (boolean, default `false` for legacy state). Explicit unread sets it and explicit
@@ -7170,6 +7279,11 @@ Create/update body:
 }
 ```
 
+`model_name` must be a saved model or, in a desktop-managed daemon, a model of
+the signed-in account (`(acecode:<account id>) <model id>`, published to the
+daemon by the page's first account sync); the Scheduled tasks page lists both
+through `GET /api/models?session_models=1`.
+
 `workspace_hash` and `workspace_cwd` must either both be present and resolve to
 the same registered workspace, or both be empty for a no-workspace LOOP.
 `use_worktree` is a boolean and defaults to `false` for new definitions. LOOP
@@ -7192,6 +7306,13 @@ workspace, each run's session is looked up in its original project, using that
 project's pins. Sessions of other LOOPs and ordinary chats are never considered.
 Databases from before these options read all three as their defaults.
 
+`catch_up_missed` (boolean, default `true`; LOOPs saved before the option read
+`true`) makes up occurrences missed while the computer slept or no daemon ran:
+when the scheduler next claims the LOOP it merges every past occurrence into one
+run, scheduled at the most recent missed time, with `missed_count` set to how
+many were merged, and moves `next_run_at_ms` to the future. With `false`, those
+occurrences are recorded as one `missed` run with reason `daemon_offline`.
+
 Supported schedules are:
 
 - `period`: `period` is `daily`, `workdays`, or `weekly`; weekly additionally
@@ -7205,9 +7326,23 @@ local offset. `valid_from_ms` / `valid_until_ms` are optional for every kind.
 Raw Cron/dialect values are deliberately absent from public responses.
 
 Run statuses are `scheduled`, `running`, `waiting_user`, `completed`, `failed`,
-and `missed`. Missed occurrences are recorded and never queued or caught up.
-Common reasons include `daemon_offline`, `daemon_interrupted`,
-`model_unavailable`, and `workspace_unavailable`. Runs may overlap: a due
+and `missed`. Missed occurrences are never queued one by one: a LOOP with
+`catch_up_missed` runs once for all of them, others record them as missed.
+The scheduler re-reads the wall clock and the LOOP database at least every 15
+seconds instead of sleeping until the next occurrence, because time the computer
+spends asleep does not count toward a thread wait; it also picks up LOOPs that
+another daemon wrote to the shared database. An occurrence the scheduler sees
+within 45 seconds of its time still runs (after a wake, a daemon restart, or a
+new workspace daemon starting); older ones are caught up once or, with
+`catch_up_missed` off, recorded as missed with reason `daemon_offline`. Before launching, the daemon re-reads `config.json` so a
+model added by another daemon is found; `model_unavailable` (which also
+disables a scheduled LOOP) means the model is missing from the saved config.
+An account model that is not available (signed out, another account, or the
+account catalog not synced yet) fails only that run with
+`account_model_unavailable` and leaves the LOOP enabled; during the first 90
+seconds after the scheduler starts, the run first waits for the catalog to
+arrive. Common reasons include `daemon_offline`, `daemon_interrupted`,
+`model_unavailable`, `account_model_unavailable`, and `workspace_unavailable`. Runs may overlap: a due
 occurrence starts even when this LOOP's previous run or another LOOP in the same
 workspace is still `running` or `waiting_user`, and several LOOPs may share the
 same minute in one workspace. `workspace_busy` appears only in history written
@@ -7475,9 +7610,14 @@ Mutating routes return the full `GET /api/channels` snapshot unless noted.
       "owner_chat": {"session_id": "sid"}
     }
   ],
-  "binds": {"qq": {"platform": "qq", "phase": "idle"}, "weixin": {"platform": "weixin", "phase": "idle"}}
+  "binds": {"qq": {"platform": "qq", "phase": "idle"}, "weixin": {"platform": "weixin", "phase": "idle"}},
+  "settings": {"verbose": false}
 }
 ```
+
+- `settings.verbose`: `true` sends the text of every step to the chat, `false`
+  (default) only the last reply of each turn. Read from `channels.verbose` in
+  config.json on every request; the owner's `/verbose` command changes the same value.
 
 - `state`: `unconfigured`, `disabled`, `connecting`, `connected`, `retrying`,
   `failed` (`retry_stopped=true` after authentication failure, ban or another
@@ -7503,6 +7643,12 @@ Mutating routes return the full `GET /api/channels` snapshot unless noted.
 - The page shows only a one-line status. Failure reasons, privacy mode, held
   outputs, bindings and send counts are written to the daemon log under
   `[channels/<platform>]`.
+
+### `PUT /api/channels/settings`
+
+Body `{"verbose": true}`. Saves `channels.verbose` and applies it to running turns.
+400 `BAD_REQUEST` when `verbose` is missing or not a boolean, 400 `CHANNEL_ERROR`
+when config.json cannot be saved (the old value stays).
 
 ### `POST /api/channels/:platform/enabled`
 
@@ -7607,6 +7753,7 @@ session id:
 | `channels_state` | one platform snapshot, same shape as an item of `platforms` |
 | `channels_bind` | `{"platform":"qq"/"weixin", "phase", "qr_url"?, "refreshes"?, "error"?, "account"?, "owner_bound"?}`; phase is `starting`, `waiting`, `completed`, `failed`, `cancelled` or `timed_out` |
 | `channels_request` | `{"platform","id","kind","name","label"}` for a new pairing request; Desktop shows a system notification |
+| `channels_settings` | `{"verbose": bool}` after the shared settings were saved, from the page or by `/verbose` |
 | `channels_platforms` | `{}`: the set of platforms changed while the daemon runs (a plugin that ships a channel was installed, enabled, disabled or removed, or a manifest appeared in / left the connectors folder). Refetch `GET /api/channels`; single-platform `channels_state` events cannot add a card |
 
 `qr_url` is the QR code content for the phone; it is never logged.
@@ -7748,8 +7895,12 @@ daemon 共用:位置 6 小时、天气 15 分钟内有效,一次失败后 5 分�
 `GET /api/home/intent-prompts` 返回当前进程缓存；`POST /api/home/intent-prompts`
 接收 `{ "force": false }`，到期时生成建议。`force: true` 用于 Ctrl+Y 调试刷新。
 两者均遵循标准认证。响应包含 `suggestions`、`model`、`refreshing`、`error`、
-`generated`、`generated_at_ms` 和 `next_refresh_at_ms`。并发 POST 合并，`refreshing: true`
+`generated`、`generated_at_ms`、`next_refresh_at_ms` 和 `idle`。并发 POST 合并，`refreshing: true`
 时客户端可短暂读取状态直至完成，不重复 POST。常规刷新检查周期为 30 分钟。
+
+定时检查是有限的：`idle: true` 表示最后一次用户对话已超过 30 分钟（或本进程还没有过对话），
+客户端不再挂下一次定时器。用户在页面上发消息（发送、插话、编辑重发、重试）后半小时检查一次；
+窗口重新获得焦点时，到期就 POST、没到期只 GET 一次状态。请求失败同样不会无限重试。
 
 `generated: true` 表示当前主会话活动已成功生成过建议（包含空建议）。仅当主会话
 成功记入新的真实用户提问或助手可见回复时重置为 false；工具、思考、元数据修改、
@@ -7766,9 +7917,10 @@ POST 直接返回缓存、任何情况下都不调模型(包括 `force: true`),�
   (`generated: false`),并且最后一条真实会话消息在 30 分钟内
   (`session_conversation_last_activity_ms`,会话还在进行)。会话停下超过 30 分钟就
   不再生成,继续显示上一批,直到再有人聊天。
-- 「真实会话消息」只算主会话里新记入的用户提问和助手可见回复;回合计时、压缩摘要、
-  系统通知、改标题、隐藏的目标续跑提示、子代理消息,以及预测消息、标题、记忆摘要
-  这类生成活动都不算。
+- 「真实会话消息」只算主会话里用户发起的回合：用户提问和它的助手可见回复。没有人在场也会
+  开的回合整个不算：后台任务叫醒、目标续跑、子代理来信、定时任务自己发的提示词、群聊代答的
+  群消息汇总（用户随后在这些会话里说话，从那条起又算）。回合计时、压缩摘要、系统通知、改标题、
+  子代理消息，以及预测消息、标题、记忆摘要这类生成活动也不算。
 - 不生成时不扫描会话、不调用模型，仅返回缓存并将下次检查推迟 30 分钟。
   `force: true` 可主动绕过时间与活动限制。生成过程中到达的新消息仍保持待生成，
   失败保留旧建议及旧成功版本。
@@ -7778,10 +7930,16 @@ POST 直接返回缓存、任何情况下都不调模型(包括 `force: true`),�
 来源是最近真实用户活动的最多 5 个非运行、非归档主会话；最多返回 4 条建议。
 后端绑定工作区，不采信模型输出的路径。点击只预填草稿及选择工作区。
 
-模型优先使用 `summary_generation.model_name`，未选择时采用最近成功生效的
+登录了 ACECode 账号、且没有指定可用的摘要模型时，固定用账号目录里的 luna（有几个时取
+`input_multiplier` 最低的）：账号里没有 luna 返回 `MODEL_UNAVAILABLE`，请求失败也不换别的模型，
+避免扣到用户手动填写的密钥上。页面等第一次账号同步有了结果再请求。
+
+没有登录账号，或指定了摘要模型时：优先使用 `summary_generation.model_name`，未选择时采用最近成功生效的
 会话模型（元数据 `model_activated_at_ms`；旧记录按最后用户消息兼容）。
 摘要模型已选择但无效不静默回退。`MODEL_UNAVAILABLE`、`TIMEOUT`、
 `GENERATION_FAILED`、`INVALID_RESPONSE` 均保留旧结果。推断不创建会话、不调用工具。
+一批建议约 1000 token，慢的模型要 20 秒以上，单次请求的上限与模型阶段预算相同（60 秒）；
+提前放弃照样计费，还拿不到结果。
 
 
 ## 会话分享与对端

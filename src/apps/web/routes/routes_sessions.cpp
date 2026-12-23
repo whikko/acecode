@@ -1286,10 +1286,7 @@ void WebServer::Impl::register_sessions() {
 
             std::string id;
             try {
-                {
-                    std::lock_guard<std::shared_mutex> config_lock(app_config_mu);
-                    refresh_default_session_preferences_for_new_session_locked();
-                }
+                prepare_new_session_options(opts);
                 id = deps.session_client->create_session(opts);
             } catch (const SessionReasoningValidationError& ex) {
                 crow::response r(400);
@@ -1533,25 +1530,7 @@ void WebServer::Impl::register_sessions() {
                 return with_cors(req, std::move(response));
             }
             if (history.paged) {
-                std::string path;
-                if (deps.session_registry) {
-                    if (auto entry = deps.session_registry->acquire(id)) {
-                        path = SessionStorage::session_path(SessionStorage::get_project_dir(entry->cwd), id);
-                    }
-                }
-                if (path.empty()) {
-                    std::vector<std::string> directories;
-                    if (!workspace_hash_hint.empty()) {
-                        if (auto workspace = resolve_workspace(workspace_hash_hint)) {
-                            directories.push_back(workspace_project_dir(*workspace));
-                        }
-                    }
-                    directories.push_back(SessionStorage::get_project_dir(deps.cwd));
-                    path = find_session_history_file(directories, id, [this, &id] {
-                        const auto meta = find_no_workspace_session_meta(id);
-                        return meta ? SessionStorage::get_project_dir(meta->cwd) : std::string{};
-                    });
-                }
+                const std::string path = session_history_path(id, workspace_hash_hint);
                 if (path.empty()) {
                     crow::response response(404, R"({"error":"SESSION_NOT_FOUND"})");
                     response.add_header("Content-Type", "application/json");

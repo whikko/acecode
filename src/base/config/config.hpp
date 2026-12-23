@@ -266,6 +266,10 @@ struct WebUiPreferencesConfig {
     // Home page task cards generated from recent sessions by the summary model.
     // Off: never calls a model for them; the home page shows the fixed cards.
     bool home_intent_prompts = true;
+    // New sessions from the WebUI start on the model the user picked last (home
+    // composer, a session's model menu, the default star), kept in state.json.
+    // Off: they start on default_model_name as before.
+    bool new_session_last_model = true;
     // What Enter does while a turn is running: `steer` inserts the message into
     // the running turn, `queue` sends it after the turn. Ctrl+Enter does the other.
     std::string busy_send_mode = "steer";   // steer | queue
@@ -475,7 +479,7 @@ struct ImageGenerationConfig {
     // 模型未传 quality 时的默认档:"standard" | "high" | "ultra"。
     std::string default_quality = "standard";
     // 实测单张 20~60 秒、4k 更久,默认 HTTP 超时会误杀。clamp [30000, 600000]。
-    int timeout_ms = 180000;
+    int timeout_ms = constants::DEFAULT_IMAGE_TIMEOUT_MS;
 };
 
 // External speech service only; ACECode does not own models or Python workers.

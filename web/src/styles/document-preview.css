@@ -1,0 +1,242 @@
+/* Word 和 Excel 预览(docs/documents.md)。 */
+.ace-document-cover {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  background: var(--ace-surface);
+}
+.ace-document-outdated {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: max-content;
+  max-width: calc(100% - 16px);
+  padding: 4px 10px;
+  border: 1px solid var(--ace-border);
+  border-radius: 999px;
+  background: var(--ace-surface);
+  box-shadow: var(--ace-shadow-lg);
+  color: var(--ace-fg-2);
+  font-size: 12px;
+  transform: translateX(-50%);
+}
+.ace-document-outdated > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ace-document-outdated button { flex: none; color: var(--ace-accent); }
+.ace-document-outdated button:hover { text-decoration: underline; }
+.ace-document-requests {
+  overflow: hidden;
+}
+.ace-document-requests .ace-selection-annotation-bubble:hover,
+.ace-document-requests .ace-selection-annotation-bubble:focus-visible {
+  z-index: 1;
+}
+/* 纸面和表格在深色界面里也是白的,气泡的边跟着用白色。 */
+.ace-document-requests .ace-selection-annotation-bubble-shape { stroke: #fff; }
+/* Word 自然排满的内容按页断开(lib/documents/wordFlow.js):一张张白纸垫在内容后面。 */
+.ace-docx-preview-doc-wrapper > section.ace-docx-preview-doc[data-word-flow] {
+  isolation: isolate;
+  overflow: visible;
+  background: none !important; /* 文档自己的底色写在元素上 */
+  box-shadow: none;
+}
+.ace-word-sheet {
+  position: absolute;
+  z-index: -1;
+  right: 0;
+  left: 0;
+  background: #fff;
+  box-shadow: 0 0 10px rgba(0, 0, 0, 0.5);
+}
+.ace-word-gap {
+  float: left;
+  width: 100%;
+  user-select: none;
+}
+/* 一行单元格从中间断开时,盖住穿过两页之间的竖线。 */
+.ace-word-strip {
+  position: absolute;
+  z-index: 2;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+.ace-document-preview {
+  display: flex;
+  flex-direction: column;
+  outline: none;
+}
+
+.ace-sheet-bar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 6px 0 10px;
+  border-bottom: 1px solid var(--ace-border-soft);
+  background: var(--ace-surface);
+  color: var(--ace-fg);
+  font-size: 12px;
+}
+.ace-document-format {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 6px;
+  border-bottom: 1px solid var(--ace-border-soft);
+  background: var(--ace-surface);
+  color: var(--ace-fg-2);
+  font-size: 12px;
+}
+.ace-document-format-gap { width: 8px; }
+.ace-document-format-style {
+  width: 72px;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ace-document-format-number { min-width: 3em; text-align: left; }
+.ace-document-format-type { display: flex; align-items: center; gap: 8px; }
+.ace-document-fill-icon {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px rgba(128, 128, 128, 0.6);
+}
+.ace-document-fill-icon[data-empty] {
+  background: linear-gradient(to top right, transparent 45%, var(--ace-danger) 45% 55%, transparent 55%) !important;
+}
+.ace-document-format-choice {
+  display: flex;
+  width: 100%;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.ace-document-format-choice > :last-child { color: var(--ace-fg-mute); font-variant-numeric: tabular-nums; }
+.ace-document-format-choice:hover { background: var(--ace-surface-hi); }
+.ace-document-format-choice[aria-pressed="true"] { color: var(--ace-accent); }
+.ace-sheet-address {
+  flex: 0 0 auto;
+  min-width: 56px;
+  color: var(--ace-fg-2);
+  font-variant-numeric: tabular-nums;
+}
+.ace-sheet-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  padding-left: 8px;
+  border-left: 1px solid var(--ace-border-soft);
+  text-overflow: ellipsis;
+  white-space: pre;
+  user-select: text;
+}
+textarea.ace-sheet-content {
+  height: 18px;
+  max-height: 96px;
+  resize: none;
+  line-height: 18px;
+  outline: none;
+  field-sizing: content;
+}
+.ace-sheet-bar:has(textarea.ace-sheet-content) { height: auto; min-height: 32px; }
+/* 一直贴在选中的格子上接收按键,开始输入才看得见。 */
+.ace-sheet-field {
+  position: absolute;
+  z-index: 2;
+  width: 0;
+  padding: 1px 4px;
+  overflow: hidden;
+  border-radius: 1px;
+  background: #fff;
+  color: #000;
+  line-height: 1.4;
+  outline: 2px solid var(--ace-accent);
+  opacity: 0;
+  pointer-events: none;
+  resize: none;
+  white-space: pre;
+  field-sizing: content;
+}
+.ace-sheet-field[data-open] { opacity: 1; pointer-events: auto; }
+/* 正在改的一段。空白照原样显示,打几个空格就看得见几个。 */
+.ace-document-preview [data-document-paragraph][contenteditable] {
+  outline: none;
+  white-space: pre-wrap;
+}
+/* 列表的项目符号后面跟着一个制表符,也跟着变的话整段会往右跳。 */
+.ace-document-preview [data-document-paragraph][contenteditable]::before,
+.ace-document-preview [data-document-paragraph][contenteditable]::after { white-space: normal; }
+.ace-document-preview[data-document-typing] .docx { cursor: text; }
+.ace-document-hint {
+  position: absolute;
+  z-index: 3;
+  max-width: calc(100% - 16px);
+  padding: 4px 8px;
+  border: 1px solid var(--ace-border);
+  border-radius: 6px;
+  background: var(--ace-surface);
+  color: var(--ace-fg);
+  font-size: 12px;
+  pointer-events: none;
+}
+.ace-sheet-problem {
+  position: absolute;
+  z-index: 3;
+  padding: 4px 8px;
+  border: 1px solid var(--ace-danger);
+  border-radius: 6px;
+  background: var(--ace-surface);
+  color: var(--ace-danger);
+  font-size: 12px;
+}
+.ace-sheet-action {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--ace-fg-2);
+}
+.ace-sheet-action:hover {
+  background: var(--ace-surface-hi);
+  color: var(--ace-fg);
+}
+.ace-sheet-area,
+.ace-document-frame {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+/* 面板窄的时候浮动条换行,不伸到外面去。 */
+.ace-document-preview .ace-slide-float {
+  flex-wrap: wrap;
+  max-width: calc(100% - 16px);
+  height: auto;
+  min-height: 40px;
+}
+/* 控件里选区的层级很高,圈在它自己里面,才盖不住输入框。 */
+.ace-sheet-area > .ace-side-spreadsheet-preview { isolation: isolate; }
+/* 控件自带的「新建工作表」和选区角上的填充柄都会改动内容,预览里不放。 */
+.ace-side-spreadsheet-preview .x-spreadsheet-bottombar .x-spreadsheet-menu > li:first-child > .x-spreadsheet-icon,
+.ace-side-spreadsheet-preview .x-spreadsheet-selector-corner {
+  display: none;
+}
+/* 控件自带的只能在表头上拖,换成 useSheetResize.js 的。 */
+.ace-side-spreadsheet-preview .x-spreadsheet-resizer { display: none !important; }
+.ace-side-spreadsheet-preview[data-sheet-border="column"] .x-spreadsheet-overlayer { cursor: col-resize; }
+.ace-side-spreadsheet-preview[data-sheet-border="row"] .x-spreadsheet-overlayer { cursor: row-resize; }
+.ace-sheet-resize-line { position: absolute; z-index: 20; top: 0; left: 0; background: var(--ace-accent); pointer-events: none; }
+.ace-sheet-resize-line[data-side="column"] { width: 1px; }
+.ace-sheet-resize-line[data-side="row"] { height: 1px; }

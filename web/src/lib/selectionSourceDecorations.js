@@ -2,7 +2,6 @@ import { unwrapMarks, wrapTextNodeRange } from './domTextMarks.js';
 import {
   groupSelectionAnnotationContexts,
   normalizeSelectionSourcePath,
-  normalizeSelectionAnnotations,
   sameSelectionSourcePath,
   selectionAnchorText,
 } from './selectionChatContext.js';
@@ -15,7 +14,6 @@ export {
 
 export const SELECTION_REFERENCE_MARK_CLASS = 'ace-selection-reference-mark';
 export const INACTIVE_SOURCE_SELECTION_MARK_CLASS = 'ace-inactive-selection-mark';
-export const SELECTION_ANNOTATION_BUBBLE_WIDTH = 23;
 
 function asString(value) {
   return value == null ? '' : String(value);
@@ -24,48 +22,6 @@ function asString(value) {
 function offsetInt(value) {
   const number = Number(value);
   return Number.isFinite(number) && number >= 0 ? Math.floor(number) : -1;
-}
-
-function finiteNumber(value, fallback = 0) {
-  const number = Number(value);
-  return Number.isFinite(number) ? number : fallback;
-}
-
-function nonEmptyClientRect(rect) {
-  if (!rect) return false;
-  const left = finiteNumber(rect.left);
-  const top = finiteNumber(rect.top);
-  const width = finiteNumber(rect.width, finiteNumber(rect.right) - left);
-  const height = finiteNumber(rect.height, finiteNumber(rect.bottom) - top);
-  return width > 0 && height > 0;
-}
-
-export function selectionAnnotationAnchorRect(mark) {
-  try {
-    const fragment = Array.from(mark?.getClientRects?.() || [])
-      .find(nonEmptyClientRect);
-    if (fragment) return fragment;
-  } catch { /* Fall through to the union rectangle. */ }
-  try {
-    return mark?.getBoundingClientRect?.() || null;
-  } catch {
-    return null;
-  }
-}
-
-export function selectionAnnotationBubbleLeft(markRect = {}, frameRect = {}, {
-  bubbleWidth = SELECTION_ANNOTATION_BUBBLE_WIDTH,
-  gap = 8,
-  margin = 6,
-} = {}) {
-  const frameLeft = finiteNumber(frameRect.left);
-  const frameWidth = Math.max(
-    0,
-    finiteNumber(frameRect.width, finiteNumber(frameRect.right) - frameLeft),
-  );
-  const rawLeft = finiteNumber(markRect.left) - frameLeft - bubbleWidth - gap;
-  const maxLeft = Math.max(margin, frameWidth - bubbleWidth - margin);
-  return Math.round(Math.min(Math.max(rawLeft, margin), maxLeft));
 }
 
 function positiveInt(value) {
@@ -100,20 +56,6 @@ function contextContentRevision(context = {}) {
     ? context.source
     : {};
   return asString(source.content_revision ?? source.contentRevision);
-}
-
-export function selectionContextsForContentRevision(contexts = [], contentRevision = '') {
-  const currentRevision = asString(contentRevision);
-  const list = Array.isArray(contexts) ? contexts : [];
-  if (!currentRevision) return list;
-  return list.filter((context) => {
-    const annotations = normalizeSelectionAnnotations(
-      context?.annotations ?? context?.annotation,
-    );
-    if (annotations.length === 0) return true;
-    const storedRevision = contextContentRevision(context);
-    return !storedRevision || storedRevision === currentRevision;
-  });
 }
 
 export function sourceLineStartOffset(text, lineNumber) {
@@ -199,10 +141,11 @@ export function groupSelectionDecorations(
   view = '',
   contentRevision = '',
 ) {
-  return groupSelectionAnnotationContexts(
-    selectionContextsForContentRevision(contexts, contentRevision),
-    { sourcePath, view },
-  );
+  // 先编号再挑:编号要与输入框卡片上的一致。文件改过以后,旧内容上的不再画。
+  return groupSelectionAnnotationContexts(contexts, { sourcePath, view }).filter((group) => {
+    const storedRevision = contextContentRevision(group.context);
+    return !contentRevision || !storedRevision || storedRevision === asString(contentRevision);
+  });
 }
 
 function textNodeParts(root, start, end) {
@@ -231,7 +174,7 @@ function textNodeParts(root, start, end) {
   return parts;
 }
 
-function wrapElementTextRange(root, start, end, groupId, annotated = false) {
+function wrapElementTextRange(root, start, end, groupId) {
   const parts = textNodeParts(root, start, end);
   const marks = [];
   for (const part of parts.reverse()) {
@@ -243,13 +186,12 @@ function wrapElementTextRange(root, start, end, groupId, annotated = false) {
     );
     if (!mark) continue;
     mark.dataset.selectionDecorationId = groupId;
-    mark.dataset.selectionAnnotated = annotated ? 'true' : 'false';
     marks.push(mark);
   }
   return marks.reverse();
 }
 
-function sourceRangeMarks(root, anchor, groupId, annotated = false) {
+function sourceRangeMarks(root, anchor, groupId) {
   const marks = [];
   const cells = Array.from(root?.querySelectorAll?.('.ace-line-code[data-source-start]') || []);
   for (const cell of cells) {
@@ -263,7 +205,6 @@ function sourceRangeMarks(root, anchor, groupId, annotated = false) {
       Math.max(0, anchor.start - cellStart),
       Math.min(cellLength, anchor.end - cellStart),
       groupId,
-      annotated,
     ));
   }
   return marks;
@@ -349,7 +290,7 @@ export function renderedPreviewTextIndex(root) {
   return { text, nodes };
 }
 
-function renderedRangeMarks(index, anchor, groupId, annotated = false) {
+function renderedRangeMarks(index, anchor, groupId) {
   const marks = [];
   const parts = [];
   for (const entry of index.nodes) {
@@ -369,7 +310,6 @@ function renderedRangeMarks(index, anchor, groupId, annotated = false) {
     );
     if (!mark) continue;
     mark.dataset.selectionDecorationId = groupId;
-    mark.dataset.selectionAnnotated = annotated ? 'true' : 'false';
     marks.push(mark);
   }
   return marks.reverse();
@@ -411,8 +351,8 @@ export function applySelectionSourceDecorations(root, {
       continue;
     }
     const marks = rendered
-      ? renderedRangeMarks(renderedIndex, anchor, group.id, group.annotations.length > 0)
-      : sourceRangeMarks(root, anchor, group.id, group.annotations.length > 0);
+      ? renderedRangeMarks(renderedIndex, anchor, group.id)
+      : sourceRangeMarks(root, anchor, group.id);
     if (marks.length === 0) {
       applied.push({
         ...group,

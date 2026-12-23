@@ -103,6 +103,10 @@ function sidebarSessionsPath(hash, opts = {}) {
   if (Number(opts.limit) > 0) qs.set('limit', String(Math.floor(opts.limit)));
   if (opts.expanded?.length) qs.set('expanded', JSON.stringify(opts.expanded));
   if (opts.reveal) qs.set('reveal', String(opts.reveal));
+  // 服务端先按这个方式排顶层行再切页;不带就是手动顺序。
+  if (opts.sort) qs.set('sort', String(opts.sort));
+  // 上次拿到的内容指纹;内容没变时服务端只回 { unchanged: true }(见 sidebarTaskListPoll.js)。
+  if (opts.ifRevision) qs.set('if_revision', String(opts.ifRevision));
   // WebView 110 has URLSearchParams, but not its newer size property.
   const text = qs.toString();
   return text ? `${path}?${text}` : path;
@@ -117,6 +121,17 @@ function usagePath(opts = {}) {
   }
   const text = qs.toString();
   return text ? `/api/usage?${text}` : '/api/usage';
+}
+
+// 定时任务列表。limit = 只要最新的几个,summary = 不带提示词,ifRevision = 上次拿到的
+// 内容指纹(没变时服务端只回 { unchanged: true })。都不传 = 全部任务的完整内容。
+export function loopsPath(options = {}) {
+  const qs = new URLSearchParams();
+  if (options.summary) qs.set('summary', '1');
+  if (Number(options.limit) > 0) qs.set('limit', String(Math.trunc(Number(options.limit))));
+  if (options.ifRevision) qs.set('if_revision', String(options.ifRevision));
+  const text = qs.toString();
+  return text ? `/api/loops?${text}` : '/api/loops';
 }
 
 function expertsPath(workspaceHash = '', id = '') {
@@ -361,7 +376,7 @@ async function request(method, path, body, base, options = {}) {
   }
 }
 
-const slidesQuery = (cwd, path) => `cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`;
+const fileQuery = (cwd, path) => `cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`;
 
 // 正文是二进制的请求;出错时与 request 一样抛 ApiError。
 async function binaryRequest(method, path, body, base) {
@@ -427,7 +442,7 @@ export function createApi(base = null) {
     getWorkspaceDraft: (hash = '') => request('GET', workspaceDraftPath(hash), undefined, base),
     setWorkspaceDraft: (hash, draft) => request('PUT', workspaceDraftPath(hash), draft, base, workspaceDraftRequestOptions(draft)),
     clearWorkspaceDraft: (hash, submitted) => request('DELETE', workspaceDraftPath(hash), submitted, base, workspaceDraftRequestOptions(submitted)),
-    listLoops:        ()             => request('GET',    '/api/loops', undefined, base),
+    listLoops:        (options={})   => request('GET',    loopsPath(options), undefined, base),
     listExperts:      (workspace='') => request('GET',    expertsPath(workspace), undefined, base),
     listExpertCapabilities: (workspace='') =>
       request('GET', expertCapabilitiesPath(workspace), undefined, base),
@@ -607,6 +622,16 @@ export function createApi(base = null) {
     withdrawSteer:    (id, clientMessageId) => request(
       'POST', `/api/sessions/${encodeURIComponent(id)}/turn/steer/withdraw`,
       { client_message_id: clientMessageId }, base),
+    // 整个会话的提问目录(位置 + 摘要),左侧回合圆点用它补上没加载的轮次。
+    getSessionTurns: (id) => {
+      const workspaceHash = String(base?.workspaceHash || base?.workspace_hash || '').trim();
+      return request(
+        'GET',
+        `/api/sessions/${encodeURIComponent(id)}/turns${workspaceHash ? `?workspace=${encodeURIComponent(workspaceHash)}` : ''}`,
+        undefined,
+        base,
+      );
+    },
     // 会话产物(这次对话生成的文档 / 表格 / 图片等文件),摘要面板用。
     sessionOutputs: (id, workspaceHash = '') => request(
       'GET',
@@ -803,6 +828,8 @@ export function createApi(base = null) {
     removeModel:      (name)         => request('DELETE', `/api/models/${encodeURIComponent(name)}`, undefined, base),
     setDefaultModel:  (name)         => request('POST',   '/api/config/default-model', {name}, base),
     getDefaultModel:  ()             => request('GET',    '/api/config/default-model', undefined, base),
+    // 首页选了登录账号的模型(不改默认模型)时记下这次选择;切换会话模型、设默认模型由 daemon 自己记。
+    rememberSelectedModel: (name)    => request('PUT',    '/api/config/last-selected-model', {name}, base),
     getCopilotAuth:   ()             => request('GET',    '/api/copilot/auth', undefined, base),
     startCopilotAuth: ()             => request('POST',   '/api/copilot/auth/device', {}, base),
     pollCopilotAuth:  (deviceCode)   => request('POST',   '/api/copilot/auth/device/poll', { device_code: deviceCode }, base),
@@ -841,6 +868,9 @@ export function createApi(base = null) {
     setSidebarExtensions: (prefs, { ifAbsent = false } = {}) => request(
       'PUT', '/api/ui/desktop/sidebar-extensions' + (ifAbsent ? '?if_absent=1' : ''), prefs, base, { keepalive: true }),
     getSidebarSort: () => request('GET', '/api/ui/desktop/sidebar-sort', undefined, base),
+    getShortcutPreferences: () => request('GET', '/api/ui/desktop/shortcuts', undefined, base),
+    setShortcutPreferences: (prefs, { ifAbsent = false } = {}) => request(
+      'PUT', '/api/ui/desktop/shortcuts' + (ifAbsent ? '?if_absent=1' : ''), prefs, base, { keepalive: true }),
     setSidebarSort: (prefs, { ifAbsent = false } = {}) => request(
       'PUT', '/api/ui/desktop/sidebar-sort' + (ifAbsent ? '?if_absent=1' : ''), prefs, base, { keepalive: true }),
     dismissDesktopOnboarding: ()     => request('POST',   '/api/ui/onboarding/desktop/dismiss', undefined, base),
@@ -1112,6 +1142,16 @@ export function createApi(base = null) {
       return request('GET', '/api/files' + qs, undefined, base);
     },
 
+    // 走实际查看器的读取路径，尤其是 PPTX 的大小上限与普通 blob 不同。
+    checkFilePreview: (cwd, path, kind, signal) => {
+      const route = {
+        image: 'files/blob', pdf: 'files/blob',
+        word: 'documents/document', spreadsheet: 'documents/document',
+        presentation: 'slides/document', editable: 'files/editable',
+      }[kind] || 'files/content';
+      return request('GET', `/api/${route}?${fileQuery(cwd, path)}&check_only=1`, undefined, base, { signal });
+    },
+
     // SidePanel "预览" tab — 读单文件原文。返回 string(text body),不是 JSON,
     // 所以走自己的 fetch + r.text() 而非通用 request()。失败抛 ApiError(同 request 风格)。
     // 415 body 形如 {error:"file too large", size:N},供前端提示用户。
@@ -1160,7 +1200,7 @@ export function createApi(base = null) {
 
     // 幻灯片编辑器(docs/slides.md)。正文是整份 pptx,版本号和能否编辑放在响应头里。
     readSlides: async (cwd, path) => {
-      const resp = await binaryRequest('GET', `/api/slides/document?${slidesQuery(cwd, path)}`, undefined, base);
+      const resp = await binaryRequest('GET', `/api/slides/document?${fileQuery(cwd, path)}`, undefined, base);
       const font = resp.headers.get('X-Slides-East-Asian-Font') || '';
       return {
         bytes: new Uint8Array(await resp.arrayBuffer()),
@@ -1169,9 +1209,9 @@ export function createApi(base = null) {
         eastAsianFont: font ? new TextDecoder().decode(Uint8Array.from(atob(font), (c) => c.charCodeAt(0))) : '',
       };
     },
-    slidesRevision: (cwd, path) => request('GET', `/api/slides/revision?${slidesQuery(cwd, path)}`, undefined, base),
+    slidesRevision: (cwd, path) => request('GET', `/api/slides/revision?${fileQuery(cwd, path)}`, undefined, base),
     saveSlides: async (cwd, path, revision, bytes) => {
-      const url = `/api/slides/document?${slidesQuery(cwd, path)}&revision=${encodeURIComponent(revision)}`;
+      const url = `/api/slides/document?${fileQuery(cwd, path)}&revision=${encodeURIComponent(revision)}`;
       return (await binaryRequest('PUT', url, bytes, base)).json();
     },
     // 在 cwd 里新建一份空白的,返回 { path, revision };重名时后台自己加序号。
@@ -1181,23 +1221,41 @@ export function createApi(base = null) {
       request('POST', '/api/slides/edit', { cwd, path, revision, edits }, base, { timeoutMs: 60000 }),
     // 页面和别处同时改了文件时合并:before 是分开之前的内容,mine 是页面现在的。合不了抛 409。
     mergeSlides: async (cwd, path, before, mine) => {
-      const url = `/api/slides/merge?${slidesQuery(cwd, path)}&base=${before.length}`;
+      const url = `/api/slides/merge?${fileQuery(cwd, path)}&base=${before.length}`;
       return (await binaryRequest('POST', url, new Blob([before, mine]), base)).json();
     },
     // source 是复制那一刻的整份内容。
     pasteSlides: (cwd, path, revision, source, query) =>
-      binaryRequest('POST', `/api/slides/paste?${slidesQuery(cwd, path)}&${new URLSearchParams({ revision, ...query })}`, source, base).then((r) => r.json()),
-    slidesPlayback: (cwd, path) => request('GET', `/api/slides/playback?${slidesQuery(cwd, path)}`, undefined, base),
+      binaryRequest('POST', `/api/slides/paste?${fileQuery(cwd, path)}&${new URLSearchParams({ revision, ...query })}`, source, base).then((r) => r.json()),
+    slidesPlayback: (cwd, path) => request('GET', `/api/slides/playback?${fileQuery(cwd, path)}`, undefined, base),
     // 各版式里占位符的位置(EMU),画版式示意图用:{ layouts: [{ part, name, boxes: [{ type, x, y, width, height }] }] }。
-    slidesLayouts: (cwd, path) => request('GET', `/api/slides/layouts?${slidesQuery(cwd, path)}`, undefined, base),
+    slidesLayouts: (cwd, path) => request('GET', `/api/slides/layouts?${fileQuery(cwd, path)}`, undefined, base),
     slidesChart: (cwd, path, part) =>
-      request('GET', `/api/slides/chart?${slidesQuery(cwd, path)}&part=${encodeURIComponent(part)}`, undefined, base),
+      request('GET', `/api/slides/chart?${fileQuery(cwd, path)}&part=${encodeURIComponent(part)}`, undefined, base),
     slidesFonts: (faces) => request('POST', '/api/slides/fonts', { faces }, base, { timeoutMs: 60000 }),
     slidesFontFile: async ({ family, bold, italic }) => {
       const query = `family=${encodeURIComponent(family)}&bold=${bold ? 1 : 0}&italic=${italic ? 1 : 0}`;
       return (await binaryRequest('GET', `/api/slides/font-file?${query}`, undefined, base)).arrayBuffer();
     },
-    suggestSlideEdit: (payload) => request('POST', '/api/slides/edit-suggestion', payload, base, { timeoutMs: 200000 }),
+
+    // Word 和 Excel 预览(docs/documents.md)。Word 给的是每段开头带编号书签的副本,书签名的前缀在 prefix 里。
+    readDocument: async (cwd, path) => {
+      const resp = await binaryRequest('GET', `/api/documents/document?${fileQuery(cwd, path)}`, undefined, base);
+      return {
+        blob: await resp.blob(),
+        revision: resp.headers.get('X-Document-Revision') || '',
+        editable: resp.headers.get('X-Document-Editable') === '1',
+        prefix: resp.headers.get('X-Document-Paragraph-Prefix') || '',
+      };
+    },
+    // 表格的值、公式、格式和行列大小(sheet_view.hpp)。
+    documentWorkbook: (cwd, path) => request('GET', `/api/documents/workbook?${fileQuery(cwd, path)}`, undefined, base, { timeoutMs: 60000 }),
+    documentRevision: (cwd, path) => request('GET', `/api/documents/revision?${fileQuery(cwd, path)}`, undefined, base),
+    // Word 每一段的编号、原文和不能改的原因。
+    documentOutline: (cwd, path) => request('GET', `/api/documents/outline?${fileQuery(cwd, path)}`, undefined, base),
+    // edits 与对话工具 docx_edit / xlsx_edit 的指令相同。
+    editDocument: (cwd, path, revision, edits) => request('POST', '/api/documents/edit', { cwd, path, revision, edits }, base, { timeoutMs: 60000 }),
+    undoDocument: (cwd, path, redo = false) => request('POST', '/api/documents/undo', { cwd, path, redo }, base, { timeoutMs: 60000 }),
 
     // SidePanel browser-native previews use an authenticated binary fetch. A
     // plain <img>/<object data="/api/..."> cannot attach the daemon token header.

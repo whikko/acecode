@@ -43,6 +43,9 @@ const locate=key=>{
 };
 window.calls=[];window.moves=[];window.reads=[];window.unreads=[];window.retained=[];window.archived=[];
 window.failArchive='';window.failMove=false;window.failPin=false;window.pinDelay=0;window.pinWrites=0;
+// Like the daemon: a group header carries the status of its unread members and of the ones in
+// memory (running, in this fixture), not of every run the task ever had.
+const listed=node=>node.children.filter(child=>child.state==='unread'||child.state==='in_progress');
 const payload=(opts={})=>{
  const tree=roots.filter(root=>!pins.includes(root.id))
   .map(root=>({...root,children:root.children.filter(child=>!pins.includes(child.id))}))
@@ -60,12 +63,25 @@ const payload=(opts={})=>{
    sidebar_latest_session:{id:latest.id,title:latest.title,workspace_hash:'w',cwd:'/fixture',active:true,
     created_at:latest.created||'2026-10-13T09:00:00Z',updated_at:latest.created||'2026-10-13T09:00:00Z',
     attention_state:latest.state||'read',...(latest.loopId?{loop_execution:{loop_id:latest.loopId}}:{})},
-   sidebar_members:node.children.map(child=>({id:child.id,state:child.state||'read',busy:child.state==='in_progress',workspace_hash:'w',cwd:'/fixture'}))}:{}),
+   sidebar_members:listed(node).map(child=>({id:child.id,state:child.state||'read',busy:child.state==='in_progress',workspace_hash:'w',cwd:'/fixture'}))}:{}),
   sidebar_key:node.key,sidebar_parent_key:parent,sidebar_child_count:node.children.length,sidebar_rank:rank,sidebar_expanded:expanded.has(node.key),
   ...(node.loopId?{loop_execution:{loop_id:node.loopId}}:{})});}
  tree.slice(0,limit).forEach((root,rank)=>{emit(root,'',rank);if(expanded.has(root.key))root.children.forEach((child,index)=>emit(child,root.key,index));});
  pins.forEach((id,index)=>{const found=locate('session:'+id);if(found)emit(found.node,'',index);});
- return {sidebar_tree:true,sessions:rows,total:tree.length,total_exact:true,has_more:limit<tree.length,visible_roots:Math.min(limit,tree.length)};
+ const result={sidebar_tree:true,sessions:rows,total:tree.length,total_exact:true,has_more:limit<tree.length,visible_roots:Math.min(limit,tree.length)};
+ // Like the daemon: the task list reports tasks beyond the page only when they are unread or
+ // running, as status rows without titles.
+ const overflow=tree.slice(limit).flatMap((root,index)=>{
+  const place={sidebar_key:root.key,sidebar_parent_key:'',sidebar_child_count:root.children.length,sidebar_rank:limit+index,sidebar_expanded:expanded.has(root.key)};
+  if(!root.group){
+   const running=root.state==='in_progress';
+   return root.state==='unread'||running?[{id:root.id,attention_state:root.state,manual_unread:!!root.manual_unread,busy:running,active:running,...place}]:[];
+  }
+  const members=listed(root).map(child=>({id:child.id,state:child.state,attention_state:child.state,busy:child.state==='in_progress'}));
+  return root.children.some(child=>child.state==='unread')?[{id:root.id,sidebar_group:true,sidebar_members:members,sidebar_latest_session_id:root.children[0].id,attention_state:'unread',active:false,busy:false,...place}]:[];
+ });
+ if(opts.tasks&&overflow.length)result.overflow=overflow;
+ return result;
 };
 Object.assign(api,{
  listWorkspaces:async()=>[{hash:'w',cwd:'/fixture',name:'acecode',active:true}],
@@ -167,11 +183,12 @@ window.fetch=async(input,options={})=>{
     expanded:JSON.parse(url.searchParams.get('expanded')||'[]'),reveal:url.searchParams.get('reveal')||undefined};
   window.calls.push({hash,opts,url:url.pathname+url.search});
   if(window.treeDelay)await new Promise(resolve=>setTimeout(resolve,window.treeDelay));
-  body=(taskList?!hash:!!hash)?payload(opts):{sidebar_tree:true,sessions:[],total:0,has_more:false,visible_roots:0};
+  body=(taskList?!hash:!!hash)?payload({...opts,tasks:!hash}):{sidebar_tree:true,sessions:[],total:0,has_more:false,visible_roots:0};
   if(taskList&&!hash){
-   for(const row of body.sessions)for(const item of [row,...(row.sidebar_members||[])]){
+   for(const row of [...body.sessions,...(body.overflow||[])])for(const item of [row,...(row.sidebar_members||[])]){
     Object.assign(item,{no_workspace:true,workspace_hash:'',cwd:''});
    }
+   window.taskOverflowKeys=(body.overflow||[]).map(row=>row.sidebar_key);
   }
  }
  return new Response(JSON.stringify(body),{headers:{'Content-Type':'application/json'}});
@@ -591,6 +608,17 @@ try {
   await page.mouse.move(700,500);
   assert.equal(await dot.evaluate(el=>el.checkVisibility({checkOpacity:true})),true);
   assert.equal(await row('task-98').count(),0);
+  // The task list is fetched one displayed batch at a time: five rows of 106, the section count
+  // comes from the server, and the unread dot above is known from the tasks reported beyond the page.
+  const taskCalls=()=>page.evaluate(()=>window.calls.filter(call=>!call.hash).map(call=>call.opts.limit));
+  assert.ok((await taskCalls()).every(limit=>limit===5),'the task list must not be fetched whole');
+  assert.match(await heading.textContent(),/任务 \(106\)/);
+  assert.equal(await page.locator('.ace-sidebar-session-row[data-desktop-session-no-workspace="true"]').count(),5);
+  assert.deepEqual(await page.evaluate(()=>window.taskOverflowKeys),['session:task-98']);
+  await page.getByRole('button',{name:'展开显示'}).first().click();
+  await row('task-10').waitFor();
+  assert.equal(await row('task-11').count(),0);
+  assert.equal((await taskCalls()).at(-1),10,'expanding fetches the next batch');
   await heading.locator('[data-sidebar-section-disclosure]').click();
   await row('task-1').waitFor({state:'detached'});
   await page.mouse.move(700,500);
@@ -604,6 +632,10 @@ try {
   assert.ok(await row('task-98').evaluate(el=>el.getBoundingClientRect().bottom<innerHeight));
   await page.screenshot({path:path.join(output,'task-located.png'),animations:'disabled'});
   await page.evaluate(()=>{window.fixture.attention('old-report','unread');window.treeDelay=150;});
+  // 每周报告 sits beyond the hundred loaded rows. Tasks have no status push for rows that are not
+  // loaded, so the page learns about it from the next periodic list request.
+  await page.waitForFunction(()=>window.taskOverflowKeys?.includes('loop:reports'),null,{timeout:12000});
+  await page.waitForTimeout(300);
   await dot.press('Enter');
   await row('old-report').waitFor();
   assert.equal(await focusedTask(),'old-report');
@@ -618,6 +650,18 @@ try {
   await page.keyboard.press('Enter');
   await dot.waitFor({state:'detached'});
   assert.deepEqual(await page.evaluate(()=>window.reads.map(item=>item.sessionId)),['task-98','old-report']);
+  // The open task (上周报告) falls beyond the loaded page once the list is collapsed back to five rows.
+  // When it turns unread the page hears of it only through the tasks reported beyond the page, and must
+  // still mark the task the user is looking at as read.
+  await page.evaluate(()=>{window.treeDelay=0;});
+  await page.getByRole('button',{name:'折叠显示'}).first().click();
+  await page.waitForFunction(()=>window.calls.filter(call=>!call.hash).at(-1)?.opts.limit===5,null,{timeout:12000});
+  await page.waitForTimeout(300);
+  assert.equal(await row('old-report').count(),0);
+  assert.equal(await page.locator('[data-selected]').textContent(),'old-report');
+  await page.evaluate(()=>window.fixture.attention('old-report','unread'));
+  await page.waitForFunction(()=>window.reads.filter(item=>item.sessionId==='old-report').length===2,null,{timeout:15000});
+  await dot.waitFor({state:'detached'});
   assert.deepEqual(errors,[]);
-  console.log(JSON.stringify({result:'PASS',browser:browser.version(),output,scenarios:53}));
+  console.log(JSON.stringify({result:'PASS',browser:browser.version(),output,scenarios:54}));
 } finally { await browser?.close(); await server.close(); }

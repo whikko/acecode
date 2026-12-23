@@ -28,6 +28,8 @@ import {
   htmlSiteRootUrl,
   isWindowsRedoKey,
   normalizeTextCaret,
+  normalizePinAreas,
+  normalizeTextPlace,
   normalizeTextRange,
   splitRangeStyles,
 } from '../lib/htmlPageFrame.js';
@@ -50,16 +52,23 @@ import {
   wrapLinkSplices,
 } from '../lib/htmlSourceMap.js';
 import { createHtmlRegionContext, normalizeHtmlRegion } from '../lib/htmlRegionContext.js';
-import { createSelectionContext } from '../lib/selectionChatContext.js';
+import { placeAnnotationMarks } from '../lib/annotationBubble.js';
+import { createSelectionContext, groupSelectionAnnotationContexts, selectionAnnotationGroupKey } from '../lib/selectionChatContext.js';
+import { selectionSourceContentRevision } from '../lib/selectionSourceDecorations.js';
+import { useWorkbenchState } from '../lib/useWorkbenchState.js';
 import { isMacShortcutHost, isShortcut } from '../lib/shortcutBindings.js';
 import { copyTextToSystemClipboard } from '../lib/systemClipboard.js';
 import { HtmlEditToolbar } from './HtmlEditToolbar.jsx';
+import { AnnotationMarks } from './SelectionAnnotationOverlay.jsx';
 import { toast } from './Toast.jsx';
 
 const HISTORY_LIMIT = 100;
-// 选区的工具栏只有「AI 编辑」。
+// 选区的工具栏只有「添加批注」。
 const REGION_CAPS = Object.freeze({});
 const HISTORY_MERGE_MS = 1000;
+const NO_PLACES = Object.freeze([]);
+const NO_AREAS = new Map();
+const MAX_PLACES = 100;
 
 // 框内的点击会让本页面获得用户激活,框内脚本伪造不了;打开链接 / 文件必须有用户操作。
 function parentUserActive(iframe) {
@@ -88,12 +97,15 @@ function safeExternalUrl(value) {
   }
 }
 
-function pinSelectionContext(selectionContext) {
+// 在 rect 旁边写批注。
+function annotateContext(selectionContext, rect) {
   const detail = {
-    action: DESKTOP_CONTEXT_ACTIONS.ADD_SELECTION_CONTEXT,
+    action: DESKTOP_CONTEXT_ACTIONS.ANNOTATE_SELECTION,
     target: null,
     handled: false,
     selectionContext,
+    rect,
+    anchor: 'selection',
   };
   window.dispatchEvent(new CustomEvent(DESKTOP_CONTEXT_ACTION_EVENT, { detail }));
   if (!detail.handled) toast({ kind: 'err', text: '输入框当前不可用' });
@@ -104,6 +116,8 @@ export default function HtmlPagePreview({
   cwd,
   path,
   sourcePath,
+  owner,
+  contexts = [],
   text,
   contentRevision = '',
   editable = false,
@@ -113,7 +127,6 @@ export default function HtmlPagePreview({
   onChange,
   onSave,
   onOpenFile,
-  onAddContext,
 }) {
   const iframeRef = useRef(null);
   const hostRef = useRef(null);
@@ -126,6 +139,9 @@ export default function HtmlPagePreview({
   // 编辑模式里拖出的一块选区(htmlRegionContext.js::normalizeHtmlRegion 的结果);和元素选中互斥。
   const [region, setRegion] = useState(null);
   const [bounds, setBounds] = useState(null);
+  // 批注过的几处在页面的哪里:{ id, revision, selector, start, end } 或 { id, revision, page }。编号和文字在输入框的引用里。
+  const [places, setPlaces] = useWorkbenchState(owner, `htmlAnnotations:${cwd}:${path}`, NO_PLACES);
+  const [pinAreas, setPinAreas] = useState(NO_AREAS); // 它们现在画在框里的什么位置
 
   const textRef = useRef(String(text ?? ''));
   const ownTextRef = useRef(null);
@@ -142,6 +158,7 @@ export default function HtmlPagePreview({
   const accent = useMemo(readAccent, []);
   // 两次外部变更之间以自己写出的草稿为准:页签状态回传晚一拍时,不能拿旧文本配新编号表。
   textRef.current = ownTextRef.current ?? String(text ?? '');
+  const revision = useMemo(() => selectionSourceContentRevision(textRef.current), [textRef.current]);
   selectionRef.current = selection;
   textRangeRef.current = textRange;
   regionRef.current = region;
@@ -153,6 +170,32 @@ export default function HtmlPagePreview({
     if (!target || !nonceRef.current) return;
     target.postMessage({ ...message, ace_html: HTML_PAGE_PROTOCOL, nonce: nonceRef.current }, '*');
   }, []);
+
+  // ---- 批注过的几处 --------------------------------------------------------------
+  // 与输入框里的引用按内容对应:引用去掉了、文件在别处改过,就不再画。
+  const quoted = useMemo(
+    () => new Map(groupSelectionAnnotationContexts(contexts, { sourcePath }).map((group) => [selectionSourceContentRevision(group.key), group])),
+    [contexts, sourcePath],
+  );
+  const pins = useMemo(
+    () => places.filter((place) => place.revision === revision && quoted.has(place.id)).map(({ revision: _, ...pin }) => pin),
+    [places, quoted, revision],
+  );
+  const pinsKey = JSON.stringify(pins);
+  const pinsRef = useRef(pins);
+  pinsRef.current = pins;
+  useEffect(() => post({ type: 'pins', pins: pinsRef.current }), [pinsKey, post]);
+  const marks = bounds ? placeAnnotationMarks([...new Set(pins.map(({ id }) => id))]
+    .map((id) => ({ ...quoted.get(id), id, areas: pinAreas.get(id) ?? [] })), bounds) : [];
+
+  // 在 rect 旁边写批注,记下它在页面的哪里。
+  const annotate = useCallback((context, rect, place) => {
+    if (place) {
+      const pin = { id: selectionSourceContentRevision(selectionAnnotationGroupKey(context)), revision: selectionSourceContentRevision(textRef.current), ...place };
+      setPlaces((list) => [...list.filter((item) => JSON.stringify(item) !== JSON.stringify(pin)), pin].slice(-MAX_PLACES));
+    }
+    annotateContext(context, rect);
+  }, [setPlaces]);
 
   // ---- 资源站点 ----------------------------------------------------------------
   useEffect(() => {
@@ -189,6 +232,7 @@ export default function HtmlPagePreview({
     setTextEditing(false);
     setTextRange(null);
     setRegion(null);
+    setPinAreas(NO_AREAS);
     setFrame({
       nonce,
       srcdoc: buildHtmlPageSrcdoc({
@@ -262,11 +306,16 @@ export default function HtmlPagePreview({
     return history.undo[history.undo.length - 1];
   }, []);
 
+  // 自己在页面上改的不影响批注指着哪里:记下的版本跟着换。
   const publishText = useCallback((next) => {
+    const from = selectionSourceContentRevision(textRef.current);
+    const to = selectionSourceContentRevision(next);
     ownTextRef.current = next;
     textRef.current = next;
+    setPlaces((list) => (list.some((place) => place.revision === from)
+      ? list.map((place) => (place.revision === from ? { ...place, revision: to } : place)) : list));
     onChange?.(next);
-  }, [onChange]);
+  }, [onChange, setPlaces]);
 
   // undo / redo 是框内反向 / 正向重放的操作;sid 是撤销 / 重做后要选中的元素。
   const commit = useCallback((splices, { mergeKey = '', undo = [], redo = [], sid = 0 } = {}) => {
@@ -374,7 +423,7 @@ export default function HtmlPagePreview({
     const caps = htmlElementCapabilities(info, record);
     if (!caps.text) {
       if (info.text) {
-        toast({ kind: 'info', text: caps.mapped ? '这个元素不能直接改文字' : '这部分由脚本生成,请用 AI 编辑' });
+        toast({ kind: 'info', text: caps.mapped ? '这个元素不能直接改文字' : '这部分由脚本生成,请用批注说明怎么改' });
       }
       return;
     }
@@ -461,14 +510,21 @@ export default function HtmlPagePreview({
     setAttributeWithHistory(record, info.sid, 'src', src);
   }, [selectedRecord, setAttributeWithHistory]);
 
-  const aiEdit = useCallback(() => {
+  // 框里的位置换成窗口里的。
+  const frameRect = ({ x, y, w = 0, h = 0 }) => {
+    const { left, top } = iframeRef.current.getBoundingClientRect();
+    return { left: left + x, top: top + y, right: left + x + w, bottom: top + y + h, width: w, height: h };
+  };
+
+  const annotateElement = useCallback(() => {
     const { info, record, caps } = selectedRecord();
     if (!info) return;
     const source = textRef.current;
-    const picked = activeTextRange()?.text || info.text;
+    const range = activeTextRange();
+    const picked = range?.text || info.text;
     let context;
     if (caps.mapped) {
-      const range = lineRangeForOffsets(source, record.start, record.end);
+      const lines = lineRangeForOffsets(source, record.start, record.end);
       const outer = outerSourceText(source, record);
       context = createSelectionContext({
         text: outer,
@@ -476,9 +532,9 @@ export default function HtmlPagePreview({
         path: sourcePath,
         kind: 'text',
         view: 'source',
-        startLine: range.startLine,
-        endLine: range.endLine,
-        lineCount: range.lineCount,
+        startLine: lines.startLine,
+        endLine: lines.endLine,
+        lineCount: lines.lineCount,
         startOffset: record.start,
         endOffset: record.end,
         contentRevision,
@@ -490,33 +546,29 @@ export default function HtmlPagePreview({
         selectedText: picked || info.outerHTML,
         path: sourcePath,
         kind: 'text',
+        view: 'rendered',
       });
     }
-    pinSelectionContext(context);
-  }, [activeTextRange, contentRevision, selectedRecord, sourcePath]);
+    annotate(context, frameRect(info.rect), { selector: info.selector, ...(range?.end > range?.start && { start: range.start, end: range.end }) });
+  }, [activeTextRange, annotate, contentRevision, selectedRecord, sourcePath]);
 
-  // 拖出的选区:作为「选区」引用加进输入框,正文带选区里元素的源码行号与片段。
-  const aiEditRegion = useCallback(() => {
+  // 拖出的选区:正文带选区里元素的源码行号与片段。
+  const annotateRegion = useCallback(() => {
     const context = createHtmlRegionContext({
       path: sourcePath, region: regionRef.current, source: textRef.current, index: indexRef.current,
     });
-    if (!context) return;
-    if (typeof onAddContext === 'function' && onAddContext(context) !== false) {
-      toast({ kind: 'ok', text: '已将选区添加到聊天' });
-    } else {
-      toast({ kind: 'err', text: '输入框当前不可用' });
-    }
-  }, [onAddContext, sourcePath]);
+    if (context) annotate(context, frameRect(regionRef.current.rect), { page: regionRef.current.page });
+  }, [annotate, sourcePath]);
 
-  const quoteText = useCallback((selected) => {
-    pinSelectionContext(createSelectionContext({
+  const annotateText = useCallback((selected, rect, place) => {
+    annotate(createSelectionContext({
       text: selected,
       selectedText: selected,
       path: sourcePath,
       kind: 'text',
       view: 'rendered',
-    }));
-  }, [sourcePath]);
+    }), rect, place);
+  }, [annotate, sourcePath]);
 
   // ---- 框内消息 ----------------------------------------------------------------
   // 框内消息一律当成不可信输入:nonce 写在 srcdoc 的脚本里,页面自己的脚本读得到,能伪造任何
@@ -568,14 +620,11 @@ export default function HtmlPagePreview({
       leadingItems.push(
         { id: 'html_page_copy', label: '复制', group: 'html-page',
           onSelect: () => copyTextToSystemClipboard(selected, window, { allowEmpty: false }) },
-        { id: 'html_page_quote', label: '引用到聊天', group: 'html-page', onSelect: () => quoteText(selected) },
+        { id: 'html_page_annotate', label: '添加批注', group: 'html-page', onSelect: () => annotateText(selected, frameRect(message), normalizeTextPlace(message.place)) },
       );
     }
-    if (editingRef.current && regionRef.current) {
-      leadingItems.push({ id: 'html_page_ai_edit', label: 'AI 编辑', group: 'html-page', onSelect: aiEditRegion });
-    } else if (editingRef.current && selectionRef.current) {
-      leadingItems.push({ id: 'html_page_ai_edit', label: 'AI 编辑', group: 'html-page', onSelect: aiEdit });
-    }
+    const annotate = editingRef.current && !selected.trim() && (regionRef.current ? annotateRegion : selectionRef.current && annotateElement);
+    if (annotate) leadingItems.push({ id: 'html_page_annotate', label: '添加批注', group: 'html-page', onSelect: annotate });
     openDesktopContextMenu({
       target: element,
       x: rect.left + Number(message.x || 0),
@@ -611,6 +660,10 @@ export default function HtmlPagePreview({
     switch (message.type) {
       case 'ready':
         post({ type: 'mode', editing: editingRef.current && !!indexRef.current });
+        post({ type: 'pins', pins: pinsRef.current });
+        break;
+      case 'pins':
+        setPinAreas(normalizePinAreas(message.pins));
         break;
       case 'scroll':
         scrollRef.current = { x: Number(message.x) || 0, y: Number(message.y) || 0 };
@@ -658,6 +711,7 @@ export default function HtmlPagePreview({
         setRegion((previous) => {
           const rect = normalizeHtmlRegion({ rect: message.rect })?.rect;
           if (!previous || !rect) return previous;
+          if (regionRef.current) regionRef.current = { ...regionRef.current, rect }; // 批注框照滚动以后的位置放
           const a = previous.rect;
           if (a.x === rect.x && a.y === rect.y && a.w === rect.w && a.h === rect.h) return previous;
           return { ...previous, rect };
@@ -673,6 +727,7 @@ export default function HtmlPagePreview({
       case 'rect':
         setSelection((previous) => {
           if (!previous || previous.sid !== message.sid || !message.rect) return previous;
+          if (selectionRef.current?.sid === message.sid) selectionRef.current = { ...selectionRef.current, rect: message.rect };
           const a = previous.rect || {};
           const b = message.rect;
           if (a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h) return previous;
@@ -685,7 +740,7 @@ export default function HtmlPagePreview({
       case 'textEditRejected':
         if (Number(message.sid) !== pendingTextEditRef.current) break;
         pendingTextEditRef.current = 0;
-        toast({ kind: 'info', text: '这段文字已被页面脚本改动,请用 AI 编辑' });
+        toast({ kind: 'info', text: '这段文字已被页面脚本改动,请用批注说明怎么改' });
         break;
       case 'textEditStarted':
         setTextEditing(true);
@@ -745,9 +800,10 @@ export default function HtmlPagePreview({
           referrerPolicy="no-referrer"
         />
       )}
+      <AnnotationMarks marks={marks} />
       {editActive && region && !selection && (
         <HtmlEditToolbar info={{ kind: 'region', rect: region.rect }} caps={REGION_CAPS} bounds={bounds}
-          onAiEdit={aiEditRegion} />
+          onAnnotate={annotateRegion} />
       )}
       {editActive && selection && caps && (
         <HtmlEditToolbar
@@ -756,7 +812,7 @@ export default function HtmlPagePreview({
           bounds={bounds}
           textEditing={textEditing}
           range={textEditing && textRange?.sid === selection.sid ? textRange : null}
-          onAiEdit={aiEdit}
+          onAnnotate={annotateElement}
           onStyle={applyStyle}
           onEditText={() => (textEditing ? endTextEdit() : beginTextEdit(selection.sid))}
           onLink={applyLink}

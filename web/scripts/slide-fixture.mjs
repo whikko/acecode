@@ -29,16 +29,12 @@ for (const dir of [workspace, path.join(profile, '.acecode'), path.join(profile,
 fs.copyFileSync(sample, deck);
 
 const listen = (server) => new Promise((resolve) => { server.listen(0, '127.0.0.1', () => resolve(server.address().port)); });
-const replies = { text: '{}' }; // 假模型下一次回什么
-export const modelRequests = [];
 const model = http.createServer((req, res) => {
-  let body = '';
-  req.on('data', (chunk) => { body += chunk; });
+  req.resume();
   req.on('end', () => {
-    modelRequests.push(body);
     const payload = {
       id: 'x', object: 'chat.completion', model: 'main-model', usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-      choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: replies.text } }],
+      choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }],
     };
     setTimeout(() => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(payload)); }, 400);
   });
@@ -75,17 +71,18 @@ import {useAppShortcuts} from '/src/lib/useAppShortcuts.js';
 import '/src/styles/globals.css';
 window.__ACECODE_DESKTOP_SHELL__=true;
 window.searchOpened=0;window.chatContexts=[];
-window.addEventListener(DESKTOP_CONTEXT_ACTION_EVENT,e=>{if(e.detail.selectionContext){window.chatContexts.push(e.detail.selectionContext);e.detail.handled=true;}});
+window.addEventListener(DESKTOP_CONTEXT_ACTION_EVENT,e=>{if(e.detail.selectionContext){window.chatContexts.push(e.detail.selectionContext);window.fixture.setContexts([...window.chatContexts]);e.detail.handled=true;}});
 const params=new URLSearchParams(location.search);
 const api=createApi({origin:'',token:params.get('token')});
 const acquire=slideDocuments.acquire;slideDocuments.acquire=(...args)=>{const lease=acquire(...args);window.store=lease.store;return lease;};
 function Fixture(){
  const [visible,setVisible]=useState(true);
- window.fixture={setVisible};
+ const [contexts,setContexts]=useState([]); // 输入框里的引用
+ window.fixture={setVisible,setContexts};
  useAppShortcuts({search:()=>{window.searchOpened++;}});
  const tab={key:'deck',type:PREVIEW_TAB_TYPES.FILE,path:params.get('path')};
  return <><main style={{display:'flex',height:'100vh'}}><textarea id="composer" style={{width:120}}/>
-  {visible&&<section style={{display:'flex',flex:1,minWidth:0}}><PreviewDetailsPanel owner="slides" api={api} sessionId="" cwd={params.get('cwd')} tabs={[tab]} activeTab={tab} onCloseTab={()=>{}} onEditFileTab={()=>{}}/></section>}
+  {visible&&<section style={{display:'flex',flex:1,minWidth:0}}><PreviewDetailsPanel owner="slides" api={api} sessionId="" cwd={params.get('cwd')} tabs={[tab]} activeTab={tab} selectionContexts={contexts} onCloseTab={()=>{}} onEditFileTab={()=>{}}/></section>}
  </main><DesktopContextMenu/></>;
 }
 createRoot(document.getElementById('root')).render(<Fixture/>);
@@ -118,7 +115,6 @@ const vite = await createServer({
 });
 
 
-export { replies as modelReplies };
 
 // pptx 里每一页的 XML(只认不压缩和 deflate 两种,够读我们和 PowerPoint 存的文件)。
 export function slideParts(bytes) {

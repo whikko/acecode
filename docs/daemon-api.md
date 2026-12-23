@@ -380,6 +380,7 @@ download when nothing changed.
 | POST | `/api/sessions/:id/background-tasks/:task_id/stop` | stop a running background task |
 | POST | `/api/sessions/:id/background` | move the running foreground command / subagent wait to the background |
 | GET | `/api/sessions/:id/outputs` | files the conversation produced (documents, spreadsheets, images) |
+| GET | `/api/sessions/:id/turns` | every question the user asked in the session, with positions and previews |
 | GET | `/api/files` | list directory |
 | GET | `/api/files/content` | read text file |
 | GET | `/api/files/blob` | read previewable binary file |
@@ -388,6 +389,12 @@ download when nothing changed.
 | POST | `/api/files/import` | copy files dragged in from the system into a workspace folder (Desktop) |
 | POST | `/api/files/html-site` | register the resource site for an HTML file preview |
 | GET | `/api/html-site/<id>/<path>` | serve a page resource for the HTML preview iframe |
+| GET | `/api/documents/document` | content for the Word / Excel preview |
+| GET | `/api/documents/workbook` | cells, looks and sizes for the Excel preview |
+| GET | `/api/documents/revision` | has the file changed |
+| GET | `/api/documents/outline` | numbers and text of a Word file's paragraphs |
+| POST | `/api/documents/edit` | change a Word / Excel file (Desktop) |
+| POST | `/api/documents/undo` | take back or repeat a change made through `edit` (Desktop) |
 | GET / PUT | `/api/slides/document` | open or safely replace a whole `.pptx` |
 | GET | `/api/slides/revision` | has the file changed |
 | POST | `/api/slides/fonts` | measurements of installed fonts for slide layout |
@@ -399,7 +406,6 @@ download when nothing changed.
 | GET | `/api/slides/chart` | the data of one chart |
 | GET | `/api/slides/layouts` | where each layout puts its placeholders |
 | GET | `/api/slides/playback` | transitions and animations for a slide show |
-| POST | `/api/slides/edit-suggestion` | ask the model how to change one slide |
 | GET | `/api/fs/roots` | browsable roots for the Web path picker |
 | GET | `/api/fs/list` | list any absolute directory for the Web path picker |
 | POST | `/api/fs/mkdir` | create one folder from the Web path picker |
@@ -428,8 +434,9 @@ download when nothing changed.
 | GET | `/api/models/catalog` | read local model catalog summary and reviewed recommendations |
 | GET | `/api/models/catalog/:provider_id` | search one provider's local model catalog |
 | POST | `/api/models/catalog/refresh` | explicitly refresh the models.dev registry when network refresh is enabled |
-| GET | `/api/config/default-model` | read default saved model name |
+| GET | `/api/config/default-model` | read default saved model name (and the last selected model while new sessions follow it) |
 | POST | `/api/config/default-model` | set default saved model |
+| PUT | `/api/config/last-selected-model` | remember a model choice that does not change the default (account models on the home page) |
 | GET | `/api/copilot/auth` | read Copilot auth status |
 | DELETE | `/api/copilot/auth` | delete saved GitHub token |
 | POST | `/api/copilot/auth/device` | start GitHub device flow |
@@ -441,6 +448,7 @@ download when nothing changed.
 | GET | `/api/ui/onboarding/desktop` | read Desktop guided-tour status |
 | GET / PUT | `/api/ui/desktop/sidebar-extensions` | read or update Desktop sidebar extension order and pins |
 | GET / PUT | `/api/ui/desktop/sidebar-sort` | read or update Desktop sidebar section sort modes |
+| GET / PUT | `/api/ui/desktop/shortcuts` | read or update Desktop custom keyboard shortcuts |
 | POST | `/api/ui/onboarding/desktop/dismiss` | dismiss the current Desktop guided-tour version |
 | GET | `/api/config/ui-preferences` | read UI preferences |
 | GET | `/api/config/desktop-multi-instance` | read global desktop multi-instance preference |
@@ -929,14 +937,45 @@ flat session-list routes retain their original protocol.
   should be included, e.g. `["loop:task-id"]`.
 - `reveal=session-id`: include the root containing this session, increasing the
   requested root page when necessary, and expand that root for a history target.
+- `sort=recent`: order the roots by last update, newest first, before the page is
+  cut, and number `sidebar_rank` in that order. Anything else (or nothing) is the
+  saved manual order. This is a view only: a move sent with `sort=recent` still
+  edits the saved manual order, and `reveal` counts pages in the order shown.
+  There is no `sort=name`; a client that sorts by name loads every row (`limit`
+  omitted) and sorts them itself.
+- `if_revision=<revision>` (GET only): the `revision` of the response the client
+  last applied for the same parameters. When the content is unchanged the
+  response is only `{"unchanged": true, "revision": "<revision>"}`.
 
 Response: `{sessions, total, total_exact:true, has_more, sidebar_tree:true,
-visible_roots}`. `total` and `visible_roots` count non-pinned roots, while
+visible_roots, revision}`, plus `overflow` on the no-workspace list (below).
+`revision` is a fingerprint of the content, ignoring
+the per-row `timestamp_ms` (rows without a read record carry the current time
+there, so it differs on every request; a real status change always moves a
+cursor or the read state as well). The Web sidebar sends `if_revision` only from
+its 5-second timer and only for the no-workspace list; a refresh that follows a
+user action always asks for the full answer, and so
+does one poll per minute. `total` and `visible_roots` count non-pinned roots, while
 `sessions` is a flat array containing those roots, the children of expanded
 roots, and separately pinned rows. Every non-pinned row adds `sidebar_key`,
 `sidebar_parent_key` (empty for roots), `sidebar_child_count`, `sidebar_rank`
 (within siblings), and `sidebar_expanded`.
 Clients must not compare `sessions.length` with root totals.
+
+`overflow` (no-workspace list only, present when the page does not reach the end
+and there is something to report): the roots after the page that are unread or
+loaded in memory. No-workspace sessions have no status snapshot over the
+WebSocket, so a client that loads one page learns about the rest from here: the
+unread indicator of the section, the taskbar badge, and which running sessions to
+keep a live connection to. Each entry is a status row, not a session row: `id`,
+the attention fields (`attention_state`, `status_cursor`, `read_cursor`,
+`manual_unread`, `busy`, ...), `active` (loaded in memory), `no_workspace`, and
+the position fields `sidebar_key`, `sidebar_rank` (its place among all roots, so
+the client knows how far to expand), `sidebar_child_count`, `sidebar_expanded`.
+A group appears when one of its members is unread, as `sidebar_group:true` with
+the same `sidebar_members` a header row carries (below). Titles and other content
+are not included; ask for a larger `limit` to get the rows. An unread or running
+root beyond the page changes `revision`.
 
 Automatic group keys use `loop:<task-id>`; manual groups anchored to a detached
 scheduled session use `group:<anchor-session-id>`. Real session keys always use
@@ -952,9 +991,15 @@ session row (the same shape as an ordinary row, never a group). Clicking a
 collapsed header expands it and opens that member; clicking an expanded header
 only collapses it. Any future parent node uses the same two fields for the same
 behavior; clients without `sidebar_latest_session` only toggle. A rename or navigation to older history never replaces the
-task name. `sidebar_members` contains compact attention snapshots for all members,
-including hidden ones, so clients can aggregate subsequent status events while
-collapsed. Headers are never busy: unread members produce `unread`, otherwise
+task name. `sidebar_members` contains compact attention snapshots for the members
+that are unread or loaded in memory, whether or not the group is expanded, so
+clients can aggregate subsequent status events while collapsed. Members that are
+read and not in memory are left out (a scheduled task can have thousands of
+runs); `sidebar_child_count` is the number of all members. A client decides
+whether a header is unread from these snapshots plus the rows of an expanded
+group. A member that is not listed cannot change state by itself; once something
+touches it, the next response lists it. Headers are never busy: unread members
+produce `unread`, otherwise
 `read`, even if a member is running. Metadata parsing is cached by modification
 time and size; neither transcripts nor hidden members' full summaries are read.
 
@@ -1937,6 +1982,10 @@ Queues a user input turn. Body:
 `attachments` may contain strings or objects with an `id` field. `contexts`
 with `type:"selection"` or `type:"page_annotations"` are sanitized and expanded
 into model-visible context while preserving the user's original display text.
+A selection quoted from a Word or Excel preview carries `source.place`
+(`paragraph 5`, `paragraphs 3-5` or `Sheet!B2:D6`, at most 400 bytes) and the first
+12 digits of the file's revision in `source.content_revision`; both reach the
+model on the source line, so it can edit without reading the file again.
 Other context objects are passed as browser context content parts.
 
 `swarm_mode` (optional) switches the session-level swarm mode before the input
@@ -2878,6 +2927,39 @@ Asks the running foreground `bash` command or blocking subagent wait to hand its
 the background registry without interrupting it. `200 {"ok": true, "busy": bool}`; `busy`
 is false when no turn was running (the request has no effect then).
 
+### Session turns
+
+#### `GET /api/sessions/:id/turns[?workspace=<hash>]`
+
+Every question the user asked in the session, including those outside the loaded history
+pages. The turn markers beside the conversation use it; see
+[web-chat/turn-markers.md](web-chat/turn-markers.md).
+
+```json
+{
+  "session_id": "sid",
+  "turns": [
+    {
+      "message_position": "18230",
+      "message_id": "0b7c…",
+      "question": "one-line preview",
+      "answer": "one-line preview"
+    }
+  ],
+  "total": 86,
+  "covered_position": "1482211"
+}
+```
+
+- `turns` is chronological and holds at most the newest 1000; `total` counts all of them.
+- `message_position` is the value the paged `messages` endpoint reports and accepts as
+  `from_position`. `message_id` is absent on legacy records without a UUID.
+- `question` is empty for attachment-only messages. `answer` is the `task_complete` summary
+  when the turn has one, otherwise its last visible assistant text, and may be empty.
+- `covered_position` is how far the transcript had been read; later records are not included.
+- Background task notices, inter-agent envelopes, hidden goal context and metadata records
+  are not questions. Missing sessions return 404.
+
 ### Session outputs
 
 #### `GET /api/sessions/:id/outputs[?workspace=<hash>]`
@@ -3222,6 +3304,19 @@ uses both flags so a bare `@` reflects the complete direct contents of the
 current cwd. Enumeration remains non-recursive and all returned paths are still
 canonicalized within the allowed cwd.
 
+### Preview availability checks
+
+The GET routes `/api/files/content`, `/api/files/editable`, `/api/files/blob`,
+`/api/documents/document` and `/api/slides/document` accept `check_only=1`.
+They require the same authentication and path access as normal reads. A
+successful check returns 204 with no body and `Cache-Control: no-store`.
+Preliminary errors retain the route's usual HTTP status and JSON error code.
+
+Text checks inspect the size and first 512 bytes. The desktop client can
+check editable decoding separately for text such as UTF-16 that contains
+zero bytes. Binary preview routes check the type and size before sending
+bytes. A successful check does not guarantee a valid or unencrypted document.
+
 ### `GET /api/files/content?cwd=<abs>&path=<rel-or-abs>`
 
 Returns `text/plain; charset=utf-8` file content. Error status examples:
@@ -3486,10 +3581,84 @@ the browser cannot find by name.
 `GET /api/slides/font-file?family=&bold=0|1&italic=0|1` returns one complete
 font. It only looks fonts up by name and never accepts a path.
 
-`POST /api/slides/edit-suggestion` with `{"session_id"?,"slide":{...},"selected":[...],"request":"..."}`
-asks the session's model (the default model without a session) and returns
-`{"text":"..."}`, the raw reply. No tools are offered and no file is touched.
-The call can take up to three minutes; a failed model request is `502`.
+### `/api/documents/*`
+
+The Word and Excel previews in file details ([documents.md](documents.md)). All
+routes need the usual token. `cwd` and `path` are query parameters and resolve
+like `/api/files/content`; `.docx`, `.xlsx` and `.xlsm` files up to 20 MiB are
+accepted (`413` with `size`, `415` for other types, `404 {"error":"not found"}`).
+
+`GET /api/documents/document?cwd=&path=` returns the bytes to draw. An Excel file
+comes back unchanged. A Word file comes back as a copy with one empty bookmark at
+the start of every paragraph, named prefix + paragraph number; the numbers are
+the ones `docx_read` and `docx_edit` use. The copy is only for drawing and is
+never written to disk. Headers:
+
+- `X-Document-Revision`: SHA-256 of the file on disk (not of the copy);
+- `X-Document-Editable`: `1` only on a Desktop-managed daemon for a file inside a
+  registered root (the `/api/files/editable` rule), otherwise `0`;
+- `X-Document-Paragraph-Prefix`: the bookmark prefix. Empty for Excel, and for a
+  Word file whose structure could not be read: it is returned unchanged.
+
+Password-protected Word files are `415 {"error":"unreadable document","detail":"encrypted or legacy file"}`.
+
+`GET /api/documents/workbook?cwd=&path=` (Excel only) returns what the grid shows:
+`{"revision","editable","date1904","styles":[...],"sheets":[{"name","cells","rows","columns","merges","row_height"}]}`.
+Rows and columns count from 1.
+
+- a cell is `[row, column, style, kind, value, formula?]`. `kind` is `n`, `s`, `b`,
+  `e`, `?` (a formula without a stored result) or `""` (only a look);
+- `rows` holds `[row, height in points or null, hidden]`, `columns`
+  `[first, last, width in characters or null, hidden]`;
+- `styles[style]` only lists what differs from the default: `format`, `bold`,
+  `italic`, `underline`, `strike`, `size`, `font`, `color`, `fill`, `align`,
+  `vertical`, `wrap`, `border: {side: [line, color]}`. Theme colors are resolved;
+- a chart sheet has no `cells`.
+
+`422 {"error":"unreadable document"}` when the workbook cannot be read.
+
+`GET /api/documents/revision?cwd=&path=` returns `{"revision":"..."}`. It is cheap
+to poll: the hash is only recomputed when size or modification time changed.
+
+`GET /api/documents/outline?cwd=&path=` (Word only) returns
+`{"revision","paragraphs":[{"n","text","style"?,"cell"?,"locked"?}],"styles":[{"id","name","default"?,"next"?}],"restricted"?}`.
+`cell` is `[table, row, column]`; `locked` says why the text cannot be edited.
+`next` is the style Word gives a new paragraph after one of this style.
+`restricted: true` means the file has editing restrictions, so
+every instruction is refused.
+
+Both `outline` and `workbook` also carry `undo` and `redo`: whether
+`POST /api/documents/undo` has anything to do.
+
+`POST /api/documents/edit` with `{"cwd","path","revision","edits":[...]}` applies
+the same instructions as `docx_edit` and `xlsx_edit`, all or none. Three forms
+exist for editing in place:
+`{"action":"join_paragraph","paragraph":n}` joins a paragraph to the end of the
+one before it, and `format` with `match` plus `start` formats exactly that
+occurrence, also across paragraphs up to `to`. Blanks do not count in either:
+`start` is the number of UTF-16 units before it from the start of `paragraph`,
+and is only looked at when `match` occurs more than once.
+`{"action":"resize","sheet","range":"C:D","width":n}` sets column widths in
+characters (above 0, at most 255), and `"range":"3:5","height":n` row heights in
+points (above 0, at most 409.5). It answers `{"revision","base","undo","redo"}`:
+`base` is the revision the change was made on.
+For an Excel file `changes` holds the cells that differ, including formulas with
+a new result and those that lost theirs because only Excel can calculate them: `{"styles"?,"sheets":[{"name","cells"}]}` in the form of
+`/api/documents/workbook`; a cell that is gone is `[row, column, 0, "", null]`.
+A sheet whose sizes changed also has its complete `rows` or `columns`.
+It is missing when the file has to be read again (more than 20,000 cells).
+`POST /api/documents/undo` with `{"cwd","path","redo"?}` answers the same. When
+the file was changed elsewhere since, it only reverts the places this change
+touched, and only if they are still as this change left them.
+
+Both need a Desktop-managed daemon and a file inside a registered root:
+
+- `403 {"error":"document is read-only here"}`;
+- `409 {"error":"file changed","revision"}`: `revision` is not the file's current
+  one. Nothing was written;
+- `409 {"error":"nothing to undo"}`, `409 {"error":"changed since","detail"}`;
+- `422 {"error":"cannot be done","detail"}`: which instruction, and why;
+- `423 {"error":"file is in use"}`: another program has the file open.
 
 ### `GET /api/fs/roots`
 
@@ -4453,8 +4622,22 @@ reasoning 可关闭，`default`、`null` 等非规范值不会进入响应。
 Returns:
 
 ```json
-{"name":"saved-model-name"}
+{"name":"saved-model-name","last_selected_model":"other-model"}
 ```
+
+`last_selected_model` is present only while `web_ui.new_session_last_model` is on
+(Settings > General > Composer「新会话沿用上次选择的模型」, default on) and the
+remembered model can still be used (an enabled saved model or an account model in
+the synced catalog). The home composer starts on it instead of the default; without
+it the page keeps its old order (current choice > default > first model).
+
+The remembered name lives in `state.json` (`last_selected_model`), shared by every
+workspace daemon. It is written when a session's model is switched
+(`POST /api/sessions/:id/model`), when the default model is set
+(`POST /api/config/default-model`), and by `PUT /api/config/last-selected-model`.
+`POST /api/sessions` and `POST /api/workspaces/:hash/sessions` without a model name
+(Alt+N, the tray's new session) use the same rule; with the setting off they start
+on the default model as before.
 
 ### `POST /api/config/default-model`
 
@@ -4469,6 +4652,13 @@ The name must exist in `saved_models`. Success returns:
 ```json
 {"default_model_name":"saved-model-name"}
 ```
+
+### `PUT /api/config/last-selected-model`
+
+Body `{"name":"(acecode:12) moonlight"}`. Remembers a choice that does not touch
+`default_model_name` (the home page picking an account model). The name must be a
+model `find_model_by_name` resolves (`404` otherwise, `400` for an empty or missing
+name); success returns `{"name":...}`, a failed `state.json` write returns `500`.
 
 ### `GET /api/sessions/:id/model?workspace=<hash>`
 
@@ -4661,6 +4851,16 @@ PUT 接收完整布局，例如 `{"order":["skills","models","mcp","experts"],"p
 侧栏「工作区」和「任务」的排序方式，认证、存储、`?if_absent=1` 与错误码同上。
 数据为 `{"workspaces":"recent","tasks":"manual"}`，两个字段都必填，取值 `recent` / `name` / `manual`。
 `recent` 和 `name` 只是界面的显示顺序，不改动 `PUT /api/workspaces/order` 和 `session-sidebar` 保存的手动顺序。
+任务列表按页取，所以「最近更新」由服务端先排序再切页（`session-sidebar` 的 `sort=recent`）；「名称」在页面上排（中文按拼音），这时页面取全部任务。
+
+### `GET /api/ui/desktop/shortcuts` 和 `PUT /api/ui/desktop/shortcuts`
+
+设置 > 快捷键的自定义项，认证、存储、`?if_absent=1` 与错误码同上（state.json 的 `desktop_shortcuts_v1`）。
+数据是动作 id 到快捷键的对象：值为 `null` 表示用户清空了这个快捷键，否则为
+`{"code":"KeyJ","key":"J","modifiers":{"ctrl":true,"meta":false},"alt":true,"shift":false}`；`{}` 表示全部恢复默认，也是有效值。
+服务端只查结构（最多 128 项，id 1–64 字节，`code` ≤ 32、`key` ≤ 16 字节），不认动作 id，以后新增的动作照存。
+桌面版（含 Edge 兼容模式）以这里为准：daemon 升级后换端口，页面换了来源，本地存储是空的；
+daemon 还没有值时页面把本地旧设置导入一次（`if_absent`）。普通浏览器不调用，只存本地。
 
 ### `GET /api/ui/onboarding/desktop`
 
@@ -4716,6 +4916,7 @@ Returns:
   "subagent_avatar_style": "geometric",
   "follow_up_prompts": true,
   "home_intent_prompts": true,
+  "new_session_last_model": true,
   "busy_send_mode": "steer",
   "confirm_message_edit": true,
   "next_step_box": true,
@@ -4798,6 +4999,13 @@ under Settings > General. Off, the client stops requesting home task cards and
 shows the fixed ones, and `POST /api/home/intent-prompts` returns the cached
 snapshot without calling a model (including `force: true`). Persisted, rejected
 with `400` when not a boolean, not part of the Desktop appearance bootstrap.
+
+`new_session_last_model` (boolean, default `true`) is the composer row
+"新会话沿用上次选择的模型" under Settings > General. On, new sessions start on the
+model the user picked last (see `GET /api/config/default-model`); off, they start
+on the default model. Other workspace daemons pick the value up from config.json
+before creating a session. Persisted, rejected with `400` when not a boolean, not
+part of the Desktop appearance bootstrap.
 
 `side_chat_retention` is how long a finished side chat is kept (Settings >
 General): `30m` (default), `1d`, or `forever`. The client clears a side chat
@@ -5474,12 +5682,27 @@ config, so later default changes apply together; custom URLs remain explicit.
 fields. Omit `api_key` to preserve it, provide a nonempty value to replace it,
 or send `"api_key":""` to clear it. URLs must use HTTPS, or loopback HTTP,
 without embedded credentials, query parameters or fragments. Timeout is clamped
-to 30,000–600,000 ms. Invalid input returns 400; persistence failure returns 500
+to 30,000–600,000 ms and defaults to 600,000 ms. Explicit overrides are preserved.
+Invalid input returns 400. Persistence failure returns 500
 without altering live settings. The write reloads and merges the on-disk config
 before persisting, preserving unrelated changes. Success returns the same
 settings snapshot and refreshes the shared image tool immediately. Existing
 requests retain their configuration snapshot; subsequent calls use the saved
 configuration. Editing/deleting a reused model connection also refreshes the tool.
+
+The tool and settings test send one generation or edit POST with a fresh
+`Idempotency-Key` and `X-Ace-Image-Recovery: 1`. Existing providers can still
+return an inline image. ACEProxy can return a small `image_result_id` matching
+that operation. The client then reads `GET /images/results/{id}` under the same
+API base URL with the same credential. It never follows redirects or resubmits
+the POST. The initial download and up to two read retries share the remaining
+timeout. Partial transfers resume by byte range when supported.
+
+ACEProxy holds opted-in results in memory for up to one hour. A restart clears
+them. At capacity it falls back to inline delivery. The registered tool guards
+against another charge in the same session turn after uncertain delivery, even
+if the model rewrites the prompt. A new user turn can authorize a new generation.
+An earlier inline-only transaction cannot be recovered by this protocol.
 
 The settings UI saves edited fields on blur, saves toggles/selects immediately,
 and flushes remaining changes when collapsing or leaving settings. Writes are
@@ -7207,7 +7430,7 @@ Routes (all use the normal daemon auth and CORS rules):
 
 | Method | Route | Purpose |
 |---|---|---|
-| `GET` | `/api/loops` | List LOOP definitions |
+| `GET` | `/api/loops?summary=1&limit=N&if_revision=R` | List LOOP definitions, newest first |
 | `POST` | `/api/loops` | Create a LOOP (`201`) |
 | `GET` | `/api/loops/:id` | Read one LOOP |
 | `PUT` | `/api/loops/:id` | Replace one LOOP |
@@ -7228,6 +7451,15 @@ When present, it is the newest run-history object for that LOOP, including its
 current `status` and timestamps. Clients may poll this route to refresh running,
 waiting, completed, missed, and failed states without keeping the details panel
 open.
+
+The response is `{"loops":[...],"total":N,"revision":"..."}`. Without parameters it
+carries every LOOP in full. A client that polls should ask for less: `limit=N`
+returns only the newest N (`total` still counts all of them), `summary=1` leaves
+out `prompt` (read it with `GET /api/loops/:id` before editing), and
+`if_revision=<revision of the last response>` answers
+`{"unchanged":true,"revision":"..."}` when nothing the client would see changed.
+The Web scheduled-tasks page uses all three and shows 50 tasks at a time; with
+1000 tasks the full list is 2.4 MB per poll.
 
 Run objects from `GET /api/loops`, `GET /api/loops/:id/runs` and
 `POST /api/loops/:id/run` also carry:
@@ -7295,10 +7527,14 @@ databases upgraded from the pre-option schema preserve existing definitions as
 sessions earlier runs left behind. Both switches on is `400
 CONFLICTING_SESSION_CLEANUP`; an out-of-range count is `400
 INVALID_KEEP_RECENT_SESSIONS`. With either switch on, every launched run (due
-or manual) afterwards walks this LOOP's run history newest first and keeps the
-first `keep_recent_sessions` sessions that are still visible in the sidebar
-(the new run's session included). Older visible sessions are archived, or
-permanently deleted together with their sub-agent sessions. Pinned and already
+or manual) schedules a pass that walks this LOOP's run history newest first and
+keeps the first `keep_recent_sessions` sessions that are still visible in the
+sidebar (the new run's session included). Older visible sessions are archived, or
+permanently deleted together with their sub-agent sessions. The pass runs in
+slices of at most 200 ms while no LOOP is due, so a long history never delays the
+next launch. A finished run whose session is already archived or gone is marked
+in the database and never looked up again; therefore a session the user takes out
+of the archive afterwards is not archived a second time. Pinned and already
 archived sessions are excluded from the count. A visible running session counts
 toward the limit. Pending work or a live external writer defers cleanup until
 a later run. Deletion also checks the descendants. After a LOOP changes
@@ -7349,6 +7585,16 @@ same minute in one workspace. `workspace_busy` appears only in history written
 by older daemons, which skipped such occurrences.
 
 Execution creates an ordinary visible session with `loop_execution` provenance.
+About two minutes after the run ends the session leaves the daemon's memory (its
+thread, buffers and writer lease are given back) and appears as an ordinary
+inactive session; nothing on disk changes. It stays loaded while a client is
+subscribed to it, a request is using it, it has background work or an active
+goal, it waits for the user, or it belongs to a mesh swarm. Resuming it works as
+for any inactive session and brings back the write boundary described below; a
+`hello` / `subscribe` frame or `POST /api/sessions/:id/messages` that still
+assumes it is loaded restores it first. What only lives in memory is lost, as
+after a daemon restart: "allow for this session" answers and the list of finished
+background tasks.
 When `use_worktree` is `false`, the task runs directly in the selected workspace.
 When it is `true` and the workspace is a Git repository, the daemon creates an
 isolated worktree; creation failure fails the run and never falls back to direct

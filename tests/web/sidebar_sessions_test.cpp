@@ -15,7 +15,10 @@
 
 #include <chrono>
 #include <fstream>
+#include <map>
+#include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 using namespace acecode;
@@ -98,6 +101,37 @@ protected:
         return cpr::Post(cpr::Url{url(endpoint())}, cpr::Header{{"Content-Type", "application/json"}},
             cpr::Body{json{{"source", source}, {"target", target}, {"placement", placement}}.dump()}, cpr::Timeout{3000});
     }
+    // 磁盘上的一个无工作区会话(「任务」):自己的工作目录、自己的项目目录。
+    // 创建时间和更新时间都用 id,所以按 id 的字典序倒排就是列表顺序。
+    void store_task(const std::string& id, const std::string& loop = {}) {
+        const auto task_cwd = (std::filesystem::path(cache) / id).string();
+        std::filesystem::create_directories(task_cwd);
+        const auto directory = SessionStorage::get_project_dir(task_cwd);
+        std::filesystem::create_directories(directory);
+        SessionMeta meta;
+        meta.id = id; meta.cwd = task_cwd; meta.title = id; meta.no_workspace = true;
+        meta.created_at = id; meta.updated_at = id; meta.loop_id = loop;
+        ASSERT_TRUE(SessionStorage::write_meta(SessionStorage::meta_path(directory, id), meta));
+    }
+    json tasks(const cpr::Parameters& query = {}) {
+        auto response = cpr::Get(cpr::Url{url("/api/session-sidebar")}, query, cpr::Timeout{3000});
+        EXPECT_EQ(response.status_code, 200) << response.text;
+        return json::parse(response.text);
+    }
+    void mark_task(const std::string& id, const std::string& action) {
+        const auto marked = cpr::Post(cpr::Url{url("/api/session-batch")},
+            cpr::Header{{"Content-Type", "application/json"}},
+            cpr::Body{json{{"action", action}, {"items", json::array({
+                {{"session_id", id}, {"no_workspace", true}}
+            })}}.dump()}, cpr::Timeout{3000});
+        ASSERT_EQ(marked.status_code, 200) << marked.text;
+    }
+    void mark_task_unread(const std::string& id) { mark_task(id, "unread"); }
+    static std::vector<std::string> row_ids(const json& rows) {
+        std::vector<std::string> ids;
+        for (const auto& row : rows) ids.push_back(row.value("id", std::string{}));
+        return ids;
+    }
 };
 
 TEST_F(SidebarSessionsHttp, BatchMovePersistsOrderAndRejectsPartialOrMalformedRequests) {
@@ -131,7 +165,9 @@ TEST_F(SidebarSessionsHttp, PagesGroupsAndReturnsAllExpandedHistory) {
     EXPECT_TRUE(page["has_more"].get<bool>());
     EXPECT_EQ(page["sessions"][0]["id"], "sidebar-group:loop:daily");
     EXPECT_EQ(page["sessions"][0]["sidebar_latest_session_id"], "run-22");
-    EXPECT_EQ(page["sessions"][0]["sidebar_members"].size(), 13u);
+    // 13 次运行都已读、都不在内存里:组头只报个数,不逐个带它们的状态。
+    EXPECT_EQ(page["sessions"][0]["sidebar_child_count"], 13);
+    EXPECT_TRUE(page["sessions"][0]["sidebar_members"].empty());
     // 场景:分组折叠时点组头,前端要直接打开最新一次执行,而子行这时并未下发。
     // 期望:组头带上那次执行的完整行(真实 id、标题、所属工作区),不是组头的合成字段。
     const auto& latest = page["sessions"][0]["sidebar_latest_session"];
@@ -247,6 +283,97 @@ TEST_F(SidebarSessionsHttp, NoWorkspaceIsIsolatedAndLiveOriginsArePreserved) {
     EXPECT_EQ(get()["total"], 1);
 }
 
+// 场景:侧栏每 5 秒取一次列表。页面带上它上次拿到的内容指纹(if_revision)再来取:
+// 先是内容没变;然后一个会话被改了名;另外用一个对不上的指纹、以及拖动分组的
+// POST 请求各试一次。
+// 期望:每份完整结果都带 16 位的 revision;指纹对得上时只回 {unchanged, revision},
+// 不带会话行;内容变了(改名)就回完整结果,指纹也换了;指纹对不上回完整结果;
+// POST 永远回完整结果(它改了布局,页面要拿结果去替换)。
+// 回归:无工作区会话几千个时,这份列表有几 MB,原来每 5 秒整份重传一次。
+TEST_F(SidebarSessionsHttp, UnchangedListIsAnsweredWithItsRevisionOnly) {
+    record("alpha"); record("beta"); record("run-1", "daily");
+    const auto first = get();
+    ASSERT_TRUE(first.contains("revision"));
+    const auto revision = first["revision"].get<std::string>();
+    EXPECT_EQ(revision.size(), 16u);
+    EXPECT_EQ(first["sessions"].size(), 3u);
+    EXPECT_EQ(get()["revision"], revision) << "same content, same fingerprint";
+
+    const auto unchanged = get({{"if_revision", revision}});
+    EXPECT_EQ(unchanged, (json{{"unchanged", true}, {"revision", revision}}));
+
+    SessionMeta renamed;
+    renamed.id = "alpha"; renamed.cwd = cwd; renamed.title = "alpha renamed";
+    renamed.created_at = "alpha"; renamed.updated_at = "alpha";
+    const auto directory = SessionStorage::get_project_dir(cwd);
+    ASSERT_TRUE(SessionStorage::write_meta(SessionStorage::meta_path(directory, "alpha"), renamed));
+    const auto changed = get({{"if_revision", revision}});
+    EXPECT_FALSE(changed.contains("unchanged"));
+    ASSERT_EQ(changed["sessions"].size(), 3u);
+    EXPECT_NE(changed["revision"], revision);
+    bool saw_new_title = false;
+    for (const auto& row : changed["sessions"]) saw_new_title = saw_new_title || row.value("title", "") == "alpha renamed";
+    EXPECT_TRUE(saw_new_title);
+
+    EXPECT_EQ(get({{"if_revision", "0000000000000000"}})["sessions"].size(), 3u);
+    // 不同的参数是不同的一份结果:展开分组后多出执行记录,指纹不同。
+    const auto expanded = get({{"expanded", "[\"loop:daily\"]"}, {"if_revision", changed["revision"].get<std::string>()}});
+    EXPECT_FALSE(expanded.contains("unchanged"));
+
+    const auto moved = cpr::Post(cpr::Url{url(endpoint())}, cpr::Parameters{{"if_revision", changed["revision"].get<std::string>()}},
+        cpr::Header{{"Content-Type", "application/json"}},
+        cpr::Body{json{{"source", "session:beta"}, {"target", "session:alpha"}, {"placement", "before"}}.dump()},
+        cpr::Timeout{3000});
+    ASSERT_EQ(moved.status_code, 200) << moved.text;
+    EXPECT_TRUE(json::parse(moved.text).contains("sessions"));
+}
+
+// 场景:三个无工作区会话躺在磁盘上(每个会话一个工作目录、一个项目目录),没有一个
+// 在运行。取「任务」列表;然后其中一个被归档(本进程经 SessionStorage::write_meta
+// 写的 meta);再拿一个不存在的会话 id、和一个工作区会话的 id 去取历史记录。
+// 期望:列表里是三个会话,归档之后下一次取就只剩两个(本进程的改动不用等轮到);
+// 不存在的 id 和工作区会话的 id 都不会被当成无工作区会话(404 / 正常返回工作区记录),
+// 而且这两次查询都不需要把每个无工作区目录探一遍。
+TEST_F(SidebarSessionsHttp, NoWorkspaceTasksOnDiskAreListedAndFollowOwnChanges) {
+    const auto task_dir = [this](const std::string& id) {
+        const auto task_cwd = (std::filesystem::path(cache) / id).string();
+        std::filesystem::create_directories(task_cwd);
+        return std::pair<std::string, std::string>{task_cwd, SessionStorage::get_project_dir(task_cwd)};
+    };
+    const auto put_task = [&](const std::string& id, bool archived) {
+        const auto [task_cwd, directory] = task_dir(id);
+        SessionMeta meta;
+        meta.id = id; meta.cwd = task_cwd; meta.title = id; meta.no_workspace = true;
+        meta.created_at = id; meta.updated_at = id; meta.archived = archived;
+        std::filesystem::create_directories(directory);
+        ASSERT_TRUE(SessionStorage::write_meta(SessionStorage::meta_path(directory, id), meta));
+    };
+    put_task("task-1", false); put_task("task-2", false); put_task("task-3", false);
+    record("workspace-session");
+    const auto tasks = [this] {
+        const auto response = cpr::Get(cpr::Url{url("/api/session-sidebar")}, cpr::Timeout{3000});
+        EXPECT_EQ(response.status_code, 200) << response.text;
+        return json::parse(response.text);
+    };
+    auto page = tasks();
+    EXPECT_EQ(page["total"], 3);
+    ASSERT_EQ(page["sessions"].size(), 3u);
+    for (const auto& row : page["sessions"]) EXPECT_TRUE(row["no_workspace"].get<bool>());
+
+    put_task("task-2", true);
+    page = tasks();
+    EXPECT_EQ(page["total"], 2);
+    for (const auto& row : page["sessions"]) EXPECT_NE(row["id"], "task-2");
+
+    EXPECT_EQ(cpr::Get(cpr::Url{url("/api/sessions/no-such-session/messages")},
+                       cpr::Parameters{{"limit", "20"}}, cpr::Timeout{3000}).status_code, 404);
+    const auto compat = cpr::Get(cpr::Url{url("/api/sessions")}, cpr::Timeout{3000});
+    ASSERT_EQ(compat.status_code, 200) << compat.text;
+    int listed_tasks = 0;
+    for (const auto& row : json::parse(compat.text)) listed_tasks += row.value("no_workspace", false) ? 1 : 0;
+    EXPECT_EQ(listed_tasks, 2) << "the compatibility list reads the same cached tasks";
+}
+
 TEST_F(SidebarSessionsHttp, PinnedRepresentativeDoesNotConsumeRootSlotsOrHideHistory) {
     record("run-1", "daily"); record("run-2", "daily"); record("run-3", "daily");
     for (int i = 0; i < 6; ++i) record("normal-" + std::to_string(i));
@@ -309,7 +436,10 @@ TEST_F(SidebarSessionsHttp, GroupUsesTaskNameLatestTimeAndUnreadAcrossAllMembers
     EXPECT_EQ(header["attention_state"], "unread");
     EXPECT_FALSE(header["busy"].get<bool>());
     EXPECT_FALSE(header["active"].get<bool>());
-    EXPECT_EQ(header["sidebar_members"].size(), 2u);
+    // 组里两次运行,只有未读的 run-1 带状态;已读的 run-2 不列,但个数里有它。
+    EXPECT_EQ(header["sidebar_child_count"], 2);
+    ASSERT_EQ(header["sidebar_members"].size(), 1u);
+    EXPECT_EQ(header["sidebar_members"][0]["id"], "run-1");
     auto renamed = *task; renamed.name = "Renamed task";
     ASSERT_TRUE(loops.update_loop(task->id, renamed, 2'000).has_value());
     EXPECT_EQ(get()["sessions"][0]["title"], "Renamed task");
@@ -442,5 +572,167 @@ TEST_F(SidebarSessionsHttp, WorkspaceWhoseFolderWasDeletedStillListsItsSessions)
     page = sidebar();
     EXPECT_EQ(page["total"], 2);
     EXPECT_TRUE(SessionStorage::read_meta(SessionStorage::meta_path(directory, "run-2")).archived);
+}
+
+// 场景:「任务」分区按页取(limit=5),磁盘上有 8 个任务和一个定时任务分组(两次运行),
+// 另有一个正在内存里的任务。排在这一页后面的任务里:task-2 被标成未读,分组里的一次
+// 运行被标成未读,内存里的那个任务没有未读。然后把同样排在页外的 task-1 也标成未读。
+// 期望:
+//   - 这一页只有 5 行,total 是全部顶层行数(8 + 1 个分组 + 1 个内存里的 = 10);
+//   - overflow 只列页外「未读的」和「在内存里的」:task-2、那个分组(只带未读的那次
+//     运行)、内存里的任务(active 为真),每条带它在整个列表里的位置 sidebar_rank;
+//     页外已读、不在内存里的任务(task-3、task-1)不出现;
+//   - overflow 的行只有状态,没有标题;
+//   - 页外的 task-1 变成未读后,这一页的 5 行一个字没变,但内容指纹必须变 —— 否则
+//     定时刷新带着旧指纹来问,只会得到一句「没变」,分区标题上的未读点和任务栏角标
+//     永远不知道它;
+//   - 不分页(limit=0)时所有任务都有行,不需要也不带 overflow。
+// 回归:任务分区原来每次取全部任务,所以页面知道每个任务的状态。无工作区会话没有
+// 工作区那样的状态推送,按页取之后页外任务的未读和运行状态只能由这份列表带回来。
+TEST_F(SidebarSessionsHttp, TasksBeyondThePageReportOnlyUnreadAndLiveOnes) {
+    for (int i = 1; i <= 8; ++i) store_task("task-" + std::to_string(i));
+    store_task("run-1", "nightly"); store_task("run-2", "nightly");
+    SessionOptions options;
+    options.no_workspace = true;
+    const auto live = registry->create(options);
+    mark_task_unread("task-2");
+    mark_task_unread("run-1");
+
+    auto page = tasks({{"limit", "5"}});
+    EXPECT_EQ(page["total"], 10);
+    EXPECT_TRUE(page["has_more"].get<bool>());
+    EXPECT_EQ(row_ids(page["sessions"]),
+              (std::vector<std::string>{"task-8", "task-7", "task-6", "task-5", "task-4"}));
+    ASSERT_TRUE(page.contains("overflow"));
+    std::map<std::string, json> beyond;
+    for (const auto& row : page["overflow"]) beyond[row.value("id", std::string{})] = row;
+    ASSERT_EQ(beyond.size(), 3u) << page["overflow"].dump();
+
+    ASSERT_TRUE(beyond.count("task-2"));
+    EXPECT_EQ(beyond["task-2"]["attention_state"], "unread");
+    EXPECT_FALSE(beyond["task-2"]["active"].get<bool>());
+    EXPECT_EQ(beyond["task-2"]["sidebar_key"], "session:task-2");
+    EXPECT_EQ(beyond["task-2"]["sidebar_rank"], 6); // task-8..task-3 排在它前面
+    EXPECT_TRUE(beyond["task-2"]["no_workspace"].get<bool>());
+    EXPECT_FALSE(beyond["task-2"].contains("title"));
+
+    ASSERT_TRUE(beyond.count("sidebar-group:loop:nightly"));
+    const auto& group = beyond["sidebar-group:loop:nightly"];
+    EXPECT_TRUE(group["sidebar_group"].get<bool>());
+    EXPECT_EQ(group["attention_state"], "unread");
+    EXPECT_EQ(group["sidebar_child_count"], 2);
+    ASSERT_EQ(group["sidebar_members"].size(), 1u) << "only the unread run is listed";
+    EXPECT_EQ(group["sidebar_members"][0]["id"], "run-1");
+
+    ASSERT_TRUE(beyond.count(live));
+    EXPECT_TRUE(beyond[live]["active"].get<bool>());
+    EXPECT_NE(beyond[live]["attention_state"], "unread");
+
+    const auto revision = page["revision"].get<std::string>();
+    EXPECT_EQ(tasks({{"limit", "5"}, {"if_revision", revision}}),
+              (json{{"unchanged", true}, {"revision", revision}}));
+    mark_task_unread("task-1");
+    const auto changed = tasks({{"limit", "5"}, {"if_revision", revision}});
+    ASSERT_FALSE(changed.contains("unchanged")) << "an unread task beyond the page must not hide behind 'unchanged'";
+    EXPECT_EQ(row_ids(changed["sessions"]), row_ids(page["sessions"]));
+    for (const auto& row : changed["sessions"]) EXPECT_EQ(row["attention_state"], "read");
+    EXPECT_EQ(changed["overflow"].size(), 4u);
+
+    const auto everything = tasks();
+    EXPECT_EQ(everything["sessions"].size(), 10u);
+    EXPECT_FALSE(everything.contains("overflow"));
+    EXPECT_FALSE(everything["has_more"].get<bool>());
+    // 工作区的列表不带 overflow:工作区有状态推送,页面不靠列表知道页外会话的状态。
+    for (int i = 0; i < 7; ++i) record("session-" + std::to_string(i));
+    EXPECT_FALSE(get({{"limit", "5"}}).contains("overflow"));
+}
+
+// 场景:一个定时任务已经跑了 40 次(都在磁盘上、都已读),其中第 7 次被标成未读;另有
+// 一次运行正在内存里(刚启动,还没有未读)。侧栏取列表时这个分组是折叠的;然后展开它;
+// 最后把未读的那次标成已读。
+// 期望:
+//   - 分组那一行的 sidebar_members 只有两条:未读的那次和在内存里的那次;其余 39 次
+//     已读、不在内存里的运行不列。组里一共多少次运行看 sidebar_child_count(41);
+//   - 组头照常是未读;展开后 41 次运行各有自己的行,组头带的成员状态仍只有那两条;
+//   - 未读的那次读掉之后,只剩在内存里的那一条,组头变回已读。
+// 回归:原来组头带着组里每一次运行的状态(每次约 0.3 KB,每条还要到会话注册表里查
+// 一次)。一个定时任务跑过两千六百次、分组排在第一页时,只取 5 行的结果仍有约 770 KB,
+// 每 5 秒一次。页面用这份成员状态只做三件事:算组头是否未读、未读定位、任务栏角标,
+// 已读且不会自己变的运行对这三件事都没有贡献。
+TEST_F(SidebarSessionsHttp, GroupRowCarriesOnlyUnreadAndLiveRuns) {
+    for (int i = 10; i < 50; ++i) store_task("run-" + std::to_string(i), "nightly");
+    SessionOptions options;
+    options.no_workspace = true; options.loop_execution = true; options.loop_id = "nightly";
+    const auto live = registry->create(options);
+    mark_task_unread("run-16");
+
+    auto page = tasks({{"limit", "5"}});
+    EXPECT_EQ(page["total"], 1);
+    ASSERT_EQ(page["sessions"].size(), 1u);
+    const auto header = page["sessions"][0];
+    EXPECT_EQ(header["id"], "sidebar-group:loop:nightly");
+    EXPECT_EQ(header["sidebar_child_count"], 41);
+    EXPECT_EQ(header["attention_state"], "unread");
+    std::map<std::string, json> listed;
+    for (const auto& member : header["sidebar_members"]) listed[member.value("id", std::string{})] = member;
+    ASSERT_EQ(listed.size(), 2u) << header["sidebar_members"].dump();
+    ASSERT_TRUE(listed.count("run-16"));
+    EXPECT_EQ(listed["run-16"]["attention_state"], "unread");
+    ASSERT_TRUE(listed.count(live));
+    EXPECT_NE(listed[live]["attention_state"], "unread");
+
+    page = tasks({{"limit", "5"}, {"expanded", "[\"loop:nightly\"]"}});
+    EXPECT_EQ(page["sessions"].size(), 42u); // 组头加 41 次运行
+    EXPECT_EQ(page["sessions"][0]["sidebar_members"].size(), 2u);
+
+    mark_task("run-16", "read");
+    const auto read = tasks({{"limit", "5"}})["sessions"][0];
+    EXPECT_EQ(read["attention_state"], "read");
+    ASSERT_EQ(read["sidebar_members"].size(), 1u);
+    EXPECT_EQ(read["sidebar_members"][0]["id"], live);
+    EXPECT_EQ(read["sidebar_child_count"], 41);
+}
+
+// 场景:6 个会话,用户手动把最旧的 a 拖到了最前面(存盘的顺序是 a f e d c b)。
+// 页面把排序方式换成「最近更新」并按页取(sort=recent&limit=5);在这个排序方式下又
+// 发生了一次拖动(c 拖到 e 前面);再定位到不在第一页的 a;最后换回手动排序。
+// 期望:
+//   - sort=recent 的第一页是更新时间最新的 5 个(f e d c b),sidebar_rank 按这个顺序
+//     从 0 排起;不带 sort 时仍是手动顺序(a f e d c);
+//   - 「最近更新」下的拖动照常存进手动顺序(a f c e d b),返回的这一页仍按更新时间排;
+//     存盘的手动顺序不能因为当时显示的是「最近更新」而丢掉 —— a 仍在最前面;
+//   - 定位(reveal)按当前显示的顺序算页数:a 在「最近更新」里排第 6,要展开到 10 行
+//     才看得到;在手动顺序里它排第 1,不用多展开。
+// 回归:排序原来只在页面上做(对已加载的行重排),取的是全部任务所以没问题。按页取
+// 之后,服务端切出来的第一页必须和页面显示的顺序是同一个,否则「最近更新」显示的
+// 只是手动顺序前 5 个的重排,真正最近更新的任务不在列表里。
+TEST_F(SidebarSessionsHttp, RecentSortPagesByUpdateTimeAndKeepsTheManualOrder) {
+    for (const std::string id : {"a", "b", "c", "d", "e", "f"}) record(id);
+    ASSERT_EQ(move("session:a", "session:f", "before").status_code, 200);
+    const std::vector<std::string> manual_first_page{"a", "f", "e", "d", "c"};
+    const std::vector<std::string> recent_first_page{"f", "e", "d", "c", "b"};
+    EXPECT_EQ(row_ids(get({{"limit", "5"}})["sessions"]), manual_first_page);
+
+    auto page = get({{"limit", "5"}, {"sort", "recent"}});
+    EXPECT_EQ(row_ids(page["sessions"]), recent_first_page);
+    EXPECT_EQ(page["total"], 6);
+    EXPECT_TRUE(page["has_more"].get<bool>());
+    for (std::size_t index = 0; index < page["sessions"].size(); ++index) {
+        EXPECT_EQ(page["sessions"][index]["sidebar_rank"], index);
+    }
+
+    const auto moved = cpr::Post(cpr::Url{url(endpoint())}, cpr::Parameters{{"limit", "5"}, {"sort", "recent"}},
+        cpr::Header{{"Content-Type", "application/json"}},
+        cpr::Body{json{{"source", "session:c"}, {"target", "session:e"}, {"placement", "before"}}.dump()},
+        cpr::Timeout{3000});
+    ASSERT_EQ(moved.status_code, 200) << moved.text;
+    EXPECT_EQ(row_ids(json::parse(moved.text)["sessions"]), recent_first_page);
+    EXPECT_EQ(row_ids(get()["sessions"]), (std::vector<std::string>{"a", "f", "c", "e", "d", "b"}));
+
+    page = get({{"limit", "5"}, {"sort", "recent"}, {"reveal", "a"}});
+    EXPECT_EQ(page["visible_roots"], 6);
+    EXPECT_FALSE(page["has_more"].get<bool>());
+    EXPECT_EQ(page["sessions"].back()["id"], "a");
+    EXPECT_EQ(get({{"limit", "5"}, {"reveal", "a"}})["visible_roots"], 5);
 }
 } // namespace

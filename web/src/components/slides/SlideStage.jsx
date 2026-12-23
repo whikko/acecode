@@ -3,6 +3,7 @@
 // 页面内容由引擎画在 canvas 上,选框、参考线、光标画在上面一层 svg 里。改字时字也由引擎画,
 // 一个看不见的输入框跟着光标走,只负责接键盘和输入法;这样换行和存盘后的样子一致。
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { placeAnnotationMarks } from '../../lib/annotationBubble.js';
 import { isDismissShortcut } from '../../lib/shortcutBindings.js';
 import { rectBounds, rectContains, resizeRect, scaleRectInBox, shapeRect, unionRects } from '../../lib/slides/geometry.js';
 import {
@@ -11,6 +12,7 @@ import {
 import { canRotate, rotate, selectedMember } from '../../lib/slides/actions.js';
 import { snapMove, snapResize } from '../../lib/slides/snapping.js';
 import { stepCharacter, stepWord, wordAt } from '../../lib/slides/text.js';
+import { AnnotationMarks } from '../SelectionAnnotationOverlay.jsx';
 import { useLatest } from './SlideControls.jsx';
 import { SlideCrop } from './SlideCrop.jsx';
 import { SlideToolbar } from './SlideToolbar.jsx';
@@ -45,7 +47,7 @@ function DragGhost({ store, frame, shapeId, rect, from, scale }) {
   return <canvas ref={ref} width={1} height={1} aria-hidden="true" className="ace-slide-ghost" style={{ transform, transformOrigin: origin }} />;
 }
 
-export function SlideStage({ store, zoom, onZoomChange, asking, onAskingChange, onAsk, cropping, onCroppingChange, onEditChart, onReplacePicture, pins = [] }) {
+export function SlideStage({ store, zoom, onZoomChange, noting, onNotingChange, onAnnotate, cropping, onCroppingChange, onEditChart, onReplacePicture, pins = [] }) {
   const hostRef = useRef(null);
   const pageRef = useRef(null);
   const canvasRef = useRef(null);
@@ -57,12 +59,11 @@ export function SlideStage({ store, zoom, onZoomChange, asking, onAskingChange, 
   const [live, setLive] = useState(null); // 拖动中的参考线、框选框、尺寸
   const [hoverId, setHoverId] = useState('');
 
-  const review = store.review?.slideId === store.slide.id ? store.review : null;
   // 看「修改前」时画的是换内容之前的那一份,只能看不能改;那时还没有这一页就是空白。
   const view = store.view();
   const viewingOld = view.deck !== store.deck;
   const frame = view.frame ?? store.frame();
-  const locked = !!review || viewingOld || !!cropping;
+  const locked = viewingOld || !!cropping;
   const fit = size.w ? Math.max(0.05, Math.min((size.w - 48) / frame.width, (size.h - 96) / frame.height)) : 0;
   const scale = fit * zoom;
   const { editing } = store;
@@ -141,7 +142,7 @@ export function SlideStage({ store, zoom, onZoomChange, asking, onAskingChange, 
     });
     return near ? { shapeId: near.id } : null;
   };
-  const prompts = store.editable && !review && !viewingOld && !cropping ? emptyPlaceholders(store.slide, frame) : [];
+  const prompts = store.editable && !viewingOld && !cropping ? emptyPlaceholders(store.slide, frame) : [];
   const otherBounds = (ids) => store.slide.shapes.filter((shape) => !ids.includes(shape.id)).map((shape) => rectBounds(shapeRect(shape)));
 
   const onPointerDown = (event) => {
@@ -151,7 +152,7 @@ export function SlideStage({ store, zoom, onZoomChange, asking, onAskingChange, 
     const hit = handle ? null : hitAt(point);
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
-    if (asking) onAskingChange('');
+    if (noting) onNotingChange(false);
     if (box && hit?.storyId === editing.storyId) {
       goalXRef.current = null;
       store.moveCaret(positionAtPoint(box, point), event.shiftKey);
@@ -374,17 +375,15 @@ export function SlideStage({ store, zoom, onZoomChange, asking, onAskingChange, 
   const outline = (rect, className, key) => (
     <rect key={key} className={className} x={px(rect.x)} y={px(rect.y)} width={px(rect.w)} height={px(rect.h)} transform={rotation(rect)} />
   );
-  const selected = review || viewingOld ? [] : store.selectedRects().map(([, rect]) => rect);
+  const selected = viewingOld ? [] : store.selectedRects().map(([, rect]) => rect);
   const selectionBox = selected.length > 1 ? { ...unionRects(selected.map(rectBounds)), rot: 0 } : selected[0] ?? null;
   const hovered = !live && !locked && hoverId && !store.selection.includes(hoverId)
     ? store.slide.shapes.find((shape) => shape.id === hoverId) : null;
-  const working = store.aiJob?.slideId === store.slide.id
-    ? store.slide.shapes.filter((shape) => store.aiJob.shapeIds.includes(shape.id)).map(shapeRect) : [];
-  const changed = review?.showAfter
-    ? (review.diff.shapeChanges ?? []).map((change) => review.diff.snapshot.slides
-      .find((slide) => slide.id === review.slideId)?.shapes.find((shape) => shape.id === change.shapeId))
-      .filter(Boolean).map(shapeRect)
-    : [];
+  // 高亮画在 svg 里,跟着对象旋转;气泡指向几个对象合起来的那一块。
+  const bubbles = placeAnnotationMarks(pins.map((pin) => {
+    const { x, y, w, h } = unionRects(pin.rects.map(rectBounds));
+    return { ...pin, areas: [{ left: px(x), top: px(y), width: px(w), height: px(h) }] };
+  }), { width: px(frame.width), height: px(frame.height) });
   const composingLine = composingRef.current && box ? lineForPosition(box, composingRef.current.at) : null;
   const anchorBounds = selectionBox && rectBounds(selectionBox);
   const visibleHandles = selectionBox ? HANDLES.filter(([name]) => name.length === 2
@@ -408,9 +407,8 @@ export function SlideStage({ store, zoom, onZoomChange, asking, onAskingChange, 
             {prompts.filter((item) => !editing || !store.selection.includes(item.shape.id)).map((item) => (
               <text key={item.shape.id} className="is-prompt" x={px(item.x)} y={px(item.y)} fontSize={px(item.size)} textAnchor={item.anchor}>{item.text}</text>
             ))}
+            {pins.map((pin) => pin.rects.map((rect, i) => outline(rect, 'is-annotated', `${pin.id}-${i}`)))}
             {hovered && outline(shapeRect(hovered), 'is-hover')}
-            {working.map((rect, i) => outline(rect, 'is-working', i))}
-            {changed.map((rect, i) => outline(rect, 'is-changed', i))}
             {selected.length > 1 && selected.map((rect, i) => outline(rect, 'is-member', i))}
             {selectionBox && !cropping && outline(ghost?.rect ?? selectionBox, editing ? 'is-selected is-editing' : 'is-selected')}
             {selectionBox && single && canRotate(single) && !selectedMember(store) && !live && !editing && !cropping && (
@@ -462,9 +460,7 @@ export function SlideStage({ store, zoom, onZoomChange, asking, onAskingChange, 
           {cropRef.current && (
             <SlideCrop store={store} {...cropRef.current} scale={scale} onClose={(done) => settle(done, () => onCroppingChange(false))} />
           )}
-          {pins.map((pin) => (
-            <span key={pin.number} className="ace-slide-pin" title={pin.note} style={{ left: px(pin.rect.x + pin.rect.w), top: px(pin.rect.y) }}>{pin.number}</span>
-          ))}
+          <AnnotationMarks marks={bubbles} highlight={false} />
           {live?.size && (
             <div className="ace-slide-size" style={{ left: px(live.size.x + live.size.w / 2), top: px(live.size.y + live.size.h) + 8 }}>
               {Math.round(live.size.w)} × {Math.round(live.size.h)}
@@ -500,7 +496,7 @@ export function SlideStage({ store, zoom, onZoomChange, asking, onAskingChange, 
               }} />
           )}
           {anchorBounds && !live && !cropping && store.editable && (
-            <SlideToolbar store={store} onCrop={() => onCroppingChange(true)} onEditChart={onEditChart} onReplacePicture={onReplacePicture} hostRef={hostRef} pageRef={pageRef} asking={asking} onAskingChange={onAskingChange} onAsk={onAsk}
+            <SlideToolbar store={store} onCrop={() => onCroppingChange(true)} onEditChart={onEditChart} onReplacePicture={onReplacePicture} hostRef={hostRef} pageRef={pageRef} noting={noting} onNotingChange={onNotingChange} onAnnotate={onAnnotate}
               anchor={{ center: px(anchorBounds.x + anchorBounds.w / 2), top: px(anchorBounds.y), bottom: px(anchorBounds.y + anchorBounds.h) }} />
           )}
         </div>

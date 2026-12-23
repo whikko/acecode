@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react';
+import { ANNOTATION_BUBBLE_PATH, ANNOTATION_BUBBLE_SIZE, firstLineArea, placeAnnotationBubble } from '../lib/annotationBubble.js';
 import { stableBySignature } from '../lib/changeReviewStability.js';
 import {
   applySelectionSourceDecorations,
@@ -8,66 +9,94 @@ import {
   groupSelectionDecorations,
   renderedPreviewTextIndex,
   resolveSelectionAnchor,
-  selectionAnnotationAnchorRect,
-  selectionAnnotationBubbleLeft,
 } from '../lib/selectionSourceDecorations.js';
 
-const BUBBLE_GAP = 28;
-const BUBBLE_LEFT = 6;
-const FIRST_MARKER_TOP = 38;
-const STALE_TOP = 38;
+const STALE_GAP = 28;
+const STALE_LEFT = 16;
+
+const relativeTo = (origin) => ({ left, top, width, height }) => ({ left: left - origin.left, top: top - origin.top, width, height });
 
 function measuredMarkers(frame, host, groups) {
   const frameRect = frame.getBoundingClientRect();
-  const hostRect = host.getBoundingClientRect();
-  const maxTop = Math.max(FIRST_MARKER_TOP, frameRect.height - 30);
-  const resolved = [];
+  const { top, bottom, left, right } = host.getBoundingClientRect();
+  const placed = [];
   const stale = [];
+  const markers = [];
   for (const group of groups) {
-    if (!group.annotations?.length || !group.annotationNumber) continue;
-    const firstMark = group.marks?.find((mark) => mark?.isConnected);
-    if (group.anchor?.status === 'resolved' && firstMark) {
-      const rect = selectionAnnotationAnchorRect(firstMark);
-      if (!rect) continue;
-      if (
-        rect.bottom < hostRect.top
-        || rect.top > hostRect.bottom
-        || rect.right < hostRect.left
-        || rect.left > hostRect.right
-      ) continue;
-      resolved.push({
-        id: group.id,
-        number: group.annotationNumber,
-        annotations: group.annotations,
-        stale: false,
-        left: selectionAnnotationBubbleLeft(rect, frameRect),
-        top: Math.min(
-          maxTop,
-          Math.max(FIRST_MARKER_TOP, rect.top - frameRect.top + rect.height / 2 - 11),
-        ),
-      });
-    } else {
-      stale.push({
-        id: group.id,
-        number: group.annotationNumber,
-        annotations: group.annotations,
-        stale: true,
-        left: BUBBLE_LEFT,
-      });
+    const marker = { id: group.id, number: group.annotationNumber, annotations: group.annotations };
+    // 编辑器里的标记比这里晚一步画出来,所以量的时候才去找。
+    const marks = group.anchor?.status === 'resolved'
+      ? [...host.querySelectorAll(`[data-selection-decoration-id="${CSS.escape(group.id)}"]`)] : [];
+    if (!marks.length) {
+      stale.push(marker);
+      continue;
     }
+    const rects = marks.flatMap((mark) => [...mark.getClientRects()]).filter(({ width, height }) => width && height);
+    if (!rects.length) continue;
+    const area = firstLineArea(rects);
+    if (area.top > bottom || area.top + area.height < top || area.left > right || area.left + area.width < left) continue;
+    const place = placeAnnotationBubble(relativeTo(frameRect)(area), frameRect, placed);
+    placed.push(place);
+    markers.push({ ...marker, place });
   }
+  // 原文已变化的没有地方可指,在左边排成一列。
+  let y = Math.max(STALE_GAP, ...placed.map((place) => place.y + STALE_GAP));
+  for (const marker of stale) {
+    markers.push({ ...marker, stale: true, place: { x: STALE_LEFT, y, angle: -90 } });
+    y += STALE_GAP;
+  }
+  return markers;
+}
 
-  resolved.sort((left, right) => left.top - right.top || left.number - right.number);
-  let previousTop = -BUBBLE_GAP;
-  for (const marker of resolved) {
-    marker.top = Math.min(maxTop, Math.max(marker.top, previousTop + BUBBLE_GAP));
-    previousTop = marker.top;
-  }
-  const staleStart = Math.max(STALE_TOP, previousTop + BUBBLE_GAP);
-  stale.forEach((marker, index) => {
-    marker.top = Math.min(maxTop, staleStart + index * BUBBLE_GAP);
-  });
-  return [...resolved, ...stale];
+// place 是圆心和尖角的方向,见 lib/annotationBubble.js。没写文字的没有悬停说明。
+export function AnnotationBubble({ number, annotations, place, label, title = label, stale = false }) {
+  return (
+    <button
+      type="button"
+      className="ace-selection-annotation-bubble"
+      data-stale={stale ? 'true' : 'false'}
+      style={{ left: place.x - ANNOTATION_BUBBLE_SIZE / 2, top: place.y - ANNOTATION_BUBBLE_SIZE / 2 }}
+      aria-label={label}
+    >
+      <svg className="ace-selection-annotation-bubble-shape" viewBox="-20 -20 40 40" aria-hidden="true">
+        <path d={ANNOTATION_BUBBLE_PATH} transform={`rotate(${place.angle})`} />
+      </svg>
+      <span className="ace-selection-annotation-bubble-number">{number}</span>
+      {(annotations.length > 0 || stale) && (
+        <span
+          className="ace-selection-annotation-bubble-tooltip"
+          data-ace-native-overlay="overlap"
+          role="tooltip"
+        >
+          <span className="ace-selection-annotation-bubble-title">{title}</span>
+          {annotations.map((annotation, index) => (
+            <span
+              className="ace-selection-annotation-bubble-item"
+              key={annotation.id || index}
+            >
+              <span>{index + 1}</span>
+              <span>{annotation.text}</span>
+            </span>
+          ))}
+        </span>
+      )}
+    </button>
+  );
+}
+
+// 编号气泡和高亮。marks 来自 lib/annotationBubble.js::placeAnnotationMarks;高亮自己画的不用 highlight。
+export function AnnotationMarks({ marks, highlight = true, className = '' }) {
+  if (!marks.length) return null;
+  return (
+    <div className={`ace-selection-annotation-layer ${className}`}>
+      {highlight && marks.map(({ id, areas }) => areas.map((area, index) => (
+        <i key={`${id}-${index}`} className="ace-annotation-area" style={area} />
+      )))}
+      {marks.map(({ id, annotationNumber, annotations, place }) => (
+        <AnnotationBubble key={id} number={annotationNumber} annotations={annotations} place={place} label={`批注 ${annotationNumber}`} />
+      ))}
+    </div>
+  );
 }
 
 export function SelectionAnnotationOverlay({
@@ -145,7 +174,7 @@ export function SelectionAnnotationOverlay({
 
   useLayoutEffect(() => {
     const host = hostRef?.current;
-    const frame = host?.closest?.('.ace-copyable-code');
+    const frame = host?.closest?.('.ace-side-preview-code');
     if (!host || !frame) {
       setMarkers([]);
       return undefined;
@@ -179,42 +208,19 @@ export function SelectionAnnotationOverlay({
   if (markers.length === 0) return null;
   return (
     <div className="ace-selection-annotation-layer">
-      {markers.map((marker) => {
-        const label = marker.stale
-          ? `批注 ${marker.number}，原文已变化`
-          : `批注 ${marker.number}`;
-        return (
-          <button
-            key={`${marker.id}-${marker.number}`}
-            type="button"
-            className="ace-selection-annotation-bubble"
-            data-stale={marker.stale ? 'true' : 'false'}
-            style={{ left: marker.left, top: marker.top }}
-            aria-label={label}
-          >
-            <span className="ace-selection-annotation-bubble-number">{marker.number}</span>
-            <span className="ace-selection-annotation-bubble-tail" aria-hidden="true" />
-            <span
-              className="ace-selection-annotation-bubble-tooltip"
-              data-ace-native-overlay="overlap"
-              role="tooltip"
-            >
-              <span className="ace-selection-annotation-bubble-title">
-                {marker.stale ? `${marker.number} · 原文已变化` : `批注 ${marker.number}`}
-              </span>
-              {marker.annotations.map((annotation, index) => (
-                <span
-                  className="ace-selection-annotation-bubble-item"
-                  key={annotation.id || index}
-                >
-                  <span>{index + 1}</span>
-                  <span>{annotation.text}</span>
-                </span>
-              ))}
-            </span>
-          </button>
-        );
-      })}
+      {markers.map((marker) => (
+        <AnnotationBubble
+          key={`${marker.id}-${marker.number}`}
+          number={marker.number}
+          annotations={marker.annotations}
+          place={marker.place}
+          stale={marker.stale}
+          label={marker.stale
+            ? `批注 ${marker.number}，原文已变化`
+            : `批注 ${marker.number}`}
+          title={marker.stale ? `${marker.number} · 原文已变化` : `批注 ${marker.number}`}
+        />
+      ))}
     </div>
   );
 }

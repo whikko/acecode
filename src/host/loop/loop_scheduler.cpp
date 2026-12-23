@@ -56,6 +56,7 @@ struct LoopScheduler::CallbackState {
     LoopScheduler::Clock clock;
     std::unordered_map<std::string, SessionClient::SubscriptionId> subscriptions;
     std::unordered_map<std::string, LoopEventState> events;
+    std::vector<std::string> finished_sessions; // 刚跑完、还没排进释放队列的会话。
 };
 
 std::string build_loop_system_context(const LoopDefinition& loop,
@@ -225,6 +226,9 @@ void LoopScheduler::stop() {
     }
     wait_cv_.notify_all();
     if (worker_.joinable()) worker_.join();
+    cleanup_queue_.clear();
+    cleanup_job_.reset();
+    finished_sessions_.clear();
     {
         std::lock_guard<std::mutex> lock(wait_mu_);
         pending_runs_.clear();
@@ -237,6 +241,7 @@ void LoopScheduler::stop() {
         for (const auto& item : callbacks_->subscriptions) subscriptions.push_back(item);
         callbacks_->subscriptions.clear();
         callbacks_->events.clear();
+        callbacks_->finished_sessions.clear();
     }
     for (const auto& [session_id, id] : subscriptions) {
         client_.unsubscribe(session_id, id);
@@ -305,6 +310,9 @@ void LoopScheduler::fail_run(const LoopDefinition& loop,
                             {}, {}, &error);
     if (disable_loop) store_.set_loop_enabled(loop.id, false, clock_(), &error);
     LOG_WARN("[loop] run " + run.id + " failed: " + reason);
+    if (session_id.empty()) return;
+    std::lock_guard<std::mutex> lock(callbacks_->mu);
+    callbacks_->finished_sessions.push_back(session_id);
 }
 
 void LoopScheduler::launch(const LoopDefinition& loop, const LoopRun& run, bool manual) {
@@ -433,6 +441,7 @@ void LoopScheduler::launch(const LoopDefinition& loop, const LoopRun& run, bool 
                             state->subscriptions.erase(it);
                         }
                         state->events.erase(session_id);
+                        state->finished_sessions.push_back(session_id);
                     }
                 }
             }
@@ -486,23 +495,66 @@ void LoopScheduler::launch(const LoopDefinition& loop, const LoopRun& run, bool 
         }
         fail_run(loop, run, "session_send_failed", false, session_id);
     }
-    cleanup_old_sessions(loop);
+    queue_old_session_cleanup(loop);
 }
 
-void LoopScheduler::cleanup_old_sessions(const LoopDefinition& loop) {
+void LoopScheduler::queue_old_session_cleanup(const LoopDefinition& loop) {
     if (session_cleanup_mode(loop) == SessionCleanupMode::Off) return;
-    StoreError error;
-    const auto sessions = store_.list_run_sessions(loop.id, &error);
-    if (!error.code.empty()) {
-        LOG_WARN("[loop] skip old session cleanup for " + loop.id + ": " + error.message);
-        return;
+    if (std::find(cleanup_queue_.begin(), cleanup_queue_.end(), loop.id) == cleanup_queue_.end()) {
+        cleanup_queue_.push_back(loop.id);
     }
-    cleanup_old_loop_sessions(loop, loop_session_storage(loop, sessions, registry_.no_workspace_cache_root()),
-                              registry_, client_);
+}
+
+bool LoopScheduler::cleanup_old_sessions_step() {
+    // 一段的长短:到点的任务最多为它多等这么久。
+    constexpr auto kCleanupSlice = std::chrono::milliseconds(200);
+    StoreError error;
+    if (!cleanup_job_) {
+        if (cleanup_queue_.empty()) return false;
+        const auto id = std::move(cleanup_queue_.front());
+        cleanup_queue_.pop_front();
+        const auto loop = store_.get_loop(id, &error);
+        auto sessions = loop && session_cleanup_mode(*loop) != SessionCleanupMode::Off
+            ? store_.list_run_sessions(id, &error, true) : std::vector<LoopRunSession>{};
+        if (!error.code.empty()) LOG_WARN("[loop] skip old session cleanup for " + id + ": " + error.message);
+        if (sessions.empty()) return true;
+        cleanup_job_ = std::make_unique<LoopSessionCleanupJob>(*loop, std::move(sessions), registry_, client_);
+    }
+    const bool done = cleanup_job_->step(std::chrono::steady_clock::now() + kCleanupSlice);
+    if (!store_.settle_run_sessions(cleanup_job_->take_settled_runs(), &error)) {
+        LOG_WARN("[loop] failed to record cleaned sessions: " + error.message);
+    }
+    if (done) cleanup_job_.reset();
+    return true;
+}
+
+bool LoopScheduler::release_finished_sessions_step() {
+    // 一段的长短:到点的任务最多为它多等这么久。
+    constexpr auto kReleaseSlice = std::chrono::milliseconds(200);
+    const auto now = clock_();
+    {
+        std::lock_guard<std::mutex> lock(callbacks_->mu);
+        for (auto& id : callbacks_->finished_sessions) {
+            finished_sessions_.push_back({std::move(id), now + kFinishedSessionCheckMs});
+        }
+        callbacks_->finished_sessions.clear();
+    }
+    const auto deadline = std::chrono::steady_clock::now() + kReleaseSlice;
+    while (!finished_sessions_.empty() && finished_sessions_.front().check_at_ms <= now) {
+        auto session = std::move(finished_sessions_.front());
+        finished_sessions_.pop_front();
+        if (registry_.release_idle_session(session.id, session.last_seq) ==
+            SessionRegistry::IdleRelease::InUse) {
+            session.check_at_ms = now + kFinishedSessionCheckMs;
+            finished_sessions_.push_back(std::move(session));
+        }
+        if (std::chrono::steady_clock::now() >= deadline) return true;
+    }
+    return false;
 }
 
 void LoopScheduler::run() {
-    // 启动是在这条线程上同步做的(建会话、建 worktree、清理旧会话),一次可能几十秒,
+    // 启动是在这条线程上同步做的(建会话、建 worktree),一次可能几十秒,
     // 同一批到点的任务排在后面等。从这批开始领(backlog_since)起到点的都照常运行,不算
     // 离线错过;积压超过这个上限的才算,避免进程在启动途中被挂起很久后把每一次都补跑出来。
     constexpr std::int64_t kLaunchBacklogLimitMs = 10 * 60 * 1000;
@@ -546,6 +598,9 @@ void LoopScheduler::run() {
             continue;
         }
         backlog_since.reset();
+        // 清理旧会话放在这里而不是启动任务时:要读的文件可能有几千个,同一时刻到点的其它
+        // 任务都在这条线程上排队。每做一小段就回到开头,先看有没有任务要启动。
+        if (cleanup_old_sessions_step() || release_finished_sessions_step()) continue;
 
         auto next = store_.earliest_next_run_at(&next_error);
         const StoreError* failed = !claim_error.code.empty() ? &claim_error

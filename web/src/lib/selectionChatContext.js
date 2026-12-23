@@ -1,8 +1,11 @@
+import { wordPlace, wordSelection } from './documents/wordParagraphs.js';
+
 export const SELECTION_CONTEXT_TYPE = 'selection';
 export const SELECTION_PREVIEW_SELECTOR = '[data-desktop-preview-path]';
 export const MAX_SELECTION_CONTEXT_CHARS = 40000;
 export const MAX_SELECTION_ANNOTATION_CHARS = 4000;
 export const MAX_SELECTION_CONTENT_REVISION_CHARS = 128;
+const MAX_SELECTION_PLACE_CHARS = 200;
 
 let annotationSequence = 0;
 
@@ -142,15 +145,30 @@ export function formatSelectionLineRange(source = {}) {
   return `${start}-${end}`;
 }
 
+// 位置不按行号记的几种:Word、Excel、PPT,网页里拖出的选区。
+const PLACED_KINDS = new Set(['word', 'spreadsheet', 'presentation', 'region']);
+const isDocumentSource = (source = {}) => PLACED_KINDS.has(source.kind);
+
+// Word 的位置记作 paragraphs 3-4、PPT 记作 slide 2、网页选区记作 region 10,20 300x200(给模型看的写法),Excel 是「工作表!地址」。
+function formatSelectionPlace(place) {
+  const paragraphs = /^paragraphs? (\d+(?:-\d+)?)$/.exec(asString(place));
+  if (paragraphs) return `第 ${paragraphs[1]} 段`;
+  const slide = /^slide (\d+)$/.exec(asString(place));
+  if (slide) return `第 ${slide[1]} 页`;
+  return /^region \d/.test(asString(place)) ? '选区' : asString(place);
+}
+
 export function formatSelectionContextLabel(ctx = {}) {
   const source = ctx.source && typeof ctx.source === 'object' ? ctx.source : {};
   const file = basenameForPath(source.path || ctx.path || ctx.label || '') || 'Selection';
+  if (isDocumentSource(source)) return source.place ? `${file} ${formatSelectionPlace(source.place)}` : file;
   const range = formatSelectionLineRange(source);
   return range ? `${file}:${range}` : file;
 }
 
 export function formatSelectionContextNote(ctx = {}) {
   const source = ctx.source && typeof ctx.source === 'object' ? ctx.source : {};
+  if (isDocumentSource(source)) return '';
   const lines = positiveInt(source.line_count ?? source.lineCount) || selectionLineCount(ctx.text);
   return lines > 0 ? `${lines} 行` : '';
 }
@@ -163,6 +181,7 @@ export function selectionContextFingerprint(ctx = {}) {
     source.start_line || source.startLine || '',
     source.end_line || source.endLine || '',
     source.content_revision || source.contentRevision || '',
+    source.place || '',
     asString(ctx.text),
   ].join('\u001f');
 }
@@ -179,6 +198,12 @@ export function selectionContextLocationKey(ctx = {}) {
   const contentRevision = asString(
     source.content_revision ?? source.contentRevision,
   ).slice(0, MAX_SELECTION_CONTENT_REVISION_CHARS);
+  // 同一段里选了不同的字是两处,所以连同原文一起认。
+  if (path && isDocumentSource(source)) {
+    return [
+      SELECTION_CONTEXT_TYPE, path, asString(source.place), startOffset, endOffset, contentRevision, selectionAnchorText(ctx),
+    ].join('\u001f');
+  }
   if (!path || (startOffset < 0 && !start)) return '';
   if (startOffset >= 0 && endOffset > startOffset) {
     return [
@@ -232,6 +257,7 @@ export function selectionAnnotationGroupKey(context = {}) {
   ].join('\u001f');
 }
 
+// 同一处的引用归成一组,按先后编号。写没写文字都一样:一组一个编号,预览里一个气泡加高亮。
 export function groupSelectionAnnotationContexts(contexts = [], {
   sourcePath = '',
   view = '',
@@ -244,7 +270,8 @@ export function groupSelectionAnnotationContexts(contexts = [], {
     if (!normalized) continue;
     const path = normalized.source?.path || '';
     if (sourcePath && !sameSelectionSourcePath(path, sourcePath)) continue;
-    const contextView = normalized.source?.view || 'source';
+    // 拖出的选区不在源码的哪一段里,源码视图不画它。
+    const contextView = normalized.source?.kind === 'region' ? 'region' : normalized.source?.view || 'source';
     if (view && contextView !== view) continue;
     const key = selectionAnnotationGroupKey(normalized);
     if (!key) continue;
@@ -253,10 +280,7 @@ export function groupSelectionAnnotationContexts(contexts = [], {
       group = {
         id: normalized.id || `selection-decoration-${stableStringHash(key)}`,
         key,
-        sourceKey: [
-          normalizeSelectionSourcePath(path),
-          contextView,
-        ].join('\u001f'),
+        sourceKey: normalizeSelectionSourcePath(path),
         context: normalized,
         annotations: [],
         annotationNumber: 0,
@@ -274,7 +298,6 @@ export function groupSelectionAnnotationContexts(contexts = [], {
 
   const numberBySource = new Map();
   for (const group of groups) {
-    if (group.annotations.length === 0) continue;
     const annotationNumber = (numberBySource.get(group.sourceKey) || 0) + 1;
     numberBySource.set(group.sourceKey, annotationNumber);
     group.annotationNumber = annotationNumber;
@@ -285,7 +308,6 @@ export function groupSelectionAnnotationContexts(contexts = [], {
 export function selectionAnnotationPresentationMap(contexts = []) {
   return new Map(
     groupSelectionAnnotationContexts(contexts)
-      .filter((group) => group.annotationNumber > 0 && group.annotations.length > 0)
       .map((group) => [
         group.key,
         {
@@ -310,6 +332,7 @@ export function createSelectionContext({
   startOffset = -1,
   endOffset = -1,
   contentRevision = '',
+  place = '',
   annotations = [],
 } = {}) {
   const clippedText = truncateSelectionText(text);
@@ -334,6 +357,7 @@ export function createSelectionContext({
   const safeContentRevision = asString(contentRevision)
     .slice(0, MAX_SELECTION_CONTENT_REVISION_CHARS);
   if (safeContentRevision) source.content_revision = safeContentRevision;
+  if (place) source.place = asString(place).slice(0, MAX_SELECTION_PLACE_CHARS);
 
   const context = {
     type: SELECTION_CONTEXT_TYPE,
@@ -413,6 +437,7 @@ export function normalizeComposerContext(ctx = {}) {
     startOffset: source.start_offset ?? source.startOffset,
     endOffset: source.end_offset ?? source.endOffset,
     contentRevision: source.content_revision ?? source.contentRevision,
+    place: source.place,
     annotations: ctx.annotations ?? ctx.annotation ?? [],
   });
   if (!normalized.text.trim()) return null;
@@ -484,15 +509,11 @@ export function contextPresentation(ctx = {}, annotationPresentations = null) {
     const label = formatSelectionContextLabel(ctx);
     const note = formatSelectionContextNote(ctx);
     const localAnnotations = normalizeSelectionAnnotations(ctx.annotations ?? ctx.annotation);
-    const grouped = localAnnotations.length > 0
-      ? annotationPresentations?.get?.(selectionAnnotationGroupKey(ctx))
-      : null;
+    const grouped = annotationPresentations?.get?.(selectionAnnotationGroupKey(ctx));
     const annotations = normalizeSelectionAnnotations(
       grouped?.annotations?.length ? grouped.annotations : localAnnotations,
     );
-    const annotationNumber = annotations.length > 0
-      ? positiveInt(grouped?.annotationNumber) || 1
-      : 0;
+    const annotationNumber = positiveInt(grouped?.annotationNumber) || (annotations.length > 0 ? 1 : 0);
     const annotationText = annotations
       .map((annotation, index) => `${index + 1}. ${annotation.text}`)
       .join('\n');
@@ -500,6 +521,7 @@ export function contextPresentation(ctx = {}, annotationPresentations = null) {
       icon: 'info',
       label,
       note,
+      annotationLabel: `批注 ${annotationNumber}`,
       title: [label, note, annotationText].filter(Boolean).join('\n'),
       annotations,
       annotationNumber,
@@ -578,7 +600,7 @@ export function textControlSelection(target) {
 }
 
 export function selectionPreviewKindSupportsActions(kind) {
-  return kind === 'text' || kind === 'markdown';
+  return kind === 'text' || kind === 'markdown' || kind === 'word';
 }
 
 function textOffsetWithinElement(root, node, offset) {
@@ -762,6 +784,17 @@ export function selectionContextFromWindowSelection({
   if (!path) return null;
   const kind = preview.getAttribute('data-desktop-preview-kind') || '';
   if (!selectionPreviewKindSupportsActions(kind)) return null;
+  if (kind === 'word') {
+    // 位置写段落编号;对不上编号(页眉、文本框)时只带原文。
+    const place = wordSelection(range);
+    return createSelectionContext({
+      id, localId, text, path, kind, view: 'rendered',
+      startOffset: place?.start ?? -1,
+      endOffset: place?.end ?? -1,
+      place: place ? wordPlace(place) : '',
+      contentRevision: preview.querySelector('[data-document-revision]')?.getAttribute('data-document-revision') || '',
+    });
+  }
   const contentRevision = preview.getAttribute('data-selection-source-revision') || '';
 
   let startLine = controlSelection?.startLine || 0;

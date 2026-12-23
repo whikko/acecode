@@ -21,6 +21,13 @@ import {
 } from './api.js';
 import { USER_ACTIVITY_EVENT, announceUserActivity } from './userActivity.js';
 
+// 整套测试在同一个进程里交错执行。下面几条要换掉全局计时器:只接管请求的超时(都在一秒以上),
+// 别的测试自己的短计时照常走;整个换掉的话,它们的计时既会混进这里的记录,又永远不会响。
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+const requestTimeouts = (fake) => (callback, delay, ...rest) => (delay >= 1000 ? fake(callback, delay) : realSetTimeout(callback, delay, ...rest));
+const requestClears = (fake = () => {}) => (timer) => (typeof timer === 'object' ? realClearTimeout(timer) : fake(timer));
+
 // 场景：用户在页面上发送、插话、编辑重发、重试；另外页面自己会查首页建议。
 // 期望：只有人的四种操作各发一次活动信号（首页建议的定时器据此重新计时），读取类请求不发；
 // 没有 window 时静默跳过。信号在调用的同步阶段发出，所以只在那一段替换全局 window。
@@ -120,6 +127,15 @@ await run('sidebar queries retain expansion, pagination and reveal when URLSearc
     const move = { source: 'session:older', target: 'loop:每日 / + 简报', placement: 'inside' };
     await api.moveSidebarSession('工作区 / one', move, options);
     await api.listSidebarSessions('', { limit: 0, expanded: [], reveal: '' });
+    // 定时刷新带上次拿到的内容指纹;没有指纹时不出现这个参数。
+    await api.listSidebarSessions('', { limit: 0, ifRevision: '0123456789abcdef' });
+    assert.equal(calls[4].url.searchParams.get('if_revision'), '0123456789abcdef');
+    assert.equal(calls[3].url.searchParams.has('if_revision'), false);
+    // 「任务」分区按页取:带 limit,「最近更新」时还带 sort;手动顺序不带 sort。
+    await api.listSidebarSessions('', { limit: 10, sort: 'recent' });
+    assert.equal(calls[5].url.searchParams.get('limit'), '10');
+    assert.equal(calls[5].url.searchParams.get('sort'), 'recent');
+    assert.equal(calls[4].url.searchParams.has('sort'), false);
     assert.equal(calls[0].url.pathname, '/api/workspaces/' + encodeURIComponent('工作区 / one') + '/session-sidebar');
     assert.equal(calls[1].url.pathname, '/api/session-sidebar');
     for (const index of [0, 1, 2]) {
@@ -263,8 +279,8 @@ await run('pasted text attachment endpoints use workspace draft paths and paste 
   const originalClearTimeout = globalThis.clearTimeout;
   const calls = [];
   const delays = [];
-  globalThis.setTimeout = (_callback, delay) => { delays.push(delay); return delays.length; };
-  globalThis.clearTimeout = () => {};
+  globalThis.setTimeout = requestTimeouts((_callback, delay) => { delays.push(delay); return delays.length; });
+  globalThis.clearTimeout = requestClears();
   globalThis.fetch = async (url, opts) => {
     calls.push({ url, opts });
     const json = !url.endsWith('/blob');
@@ -315,8 +331,8 @@ await run('first message that creates a worktree waits longer than an ordinary s
   const originalSetTimeout = globalThis.setTimeout;
   const originalClearTimeout = globalThis.clearTimeout;
   const delays = [];
-  globalThis.setTimeout = (_callback, delay) => { delays.push(delay); return delays.length; };
-  globalThis.clearTimeout = () => {};
+  globalThis.setTimeout = requestTimeouts((_callback, delay) => { delays.push(delay); return delays.length; });
+  globalThis.clearTimeout = requestClears();
   globalThis.fetch = async () => ({
     ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ ok: true }),
   });
@@ -340,14 +356,14 @@ await run('ordinary API requests abort with a structured timeout error', async (
   const originalClearTimeout = globalThis.clearTimeout;
   let scheduledDelay = null;
   let clearedTimer = null;
-  globalThis.setTimeout = (callback, delay) => {
+  globalThis.setTimeout = requestTimeouts((callback, delay) => {
     scheduledDelay = delay;
     queueMicrotask(callback);
     return 91;
-  };
-  globalThis.clearTimeout = (timer) => {
+  });
+  globalThis.clearTimeout = requestClears((timer) => {
     clearedTimer = timer;
-  };
+  });
   globalThis.fetch = async (_url, opts) => new Promise((_resolve, reject) => {
     opts.signal.addEventListener('abort', () => {
       const error = new Error('aborted');
@@ -375,10 +391,10 @@ await run('native-dialog API requests remain exempt from the default timeout', a
   const originalFetch = globalThis.fetch;
   const originalSetTimeout = globalThis.setTimeout;
   let timerScheduled = false;
-  globalThis.setTimeout = () => {
+  globalThis.setTimeout = requestTimeouts(() => {
     timerScheduled = true;
     return 92;
-  };
+  });
   globalThis.fetch = async (_url, opts) => ({
     ok: true,
     status: 200,
@@ -1509,10 +1525,10 @@ await run('GUI update checks and starts are exempt from the default 30-second ti
   const previousFetch = globalThis.fetch;
   const previousSetTimeout = globalThis.setTimeout;
   let timerScheduled = false;
-  globalThis.setTimeout = () => {
+  globalThis.setTimeout = requestTimeouts(() => {
     timerScheduled = true;
     return 93;
-  };
+  });
   globalThis.fetch = async () => ({
     ok: true,
     status: 202,
@@ -1708,6 +1724,34 @@ await run('Hook management API methods use encoded hook ids and expected endpoin
     }
   } finally {
     globalThis.fetch = previousFetch;
+  }
+});
+
+await run('file checks use the authenticated route and size limit of each viewer', async () => {
+  const originalFetch = globalThis.fetch;
+  const client = createApi({ origin: 'http://preview.test', token: 'test-only' });
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url: new URL(url), options });
+    return new Response(null, { status: 204 });
+  };
+  try {
+    for (const [kind, route] of Object.entries({
+      text: 'files/content', markdown: 'files/content', editable: 'files/editable',
+      image: 'files/blob', pdf: 'files/blob', presentation: 'slides/document',
+      word: 'documents/document', spreadsheet: 'documents/document',
+    })) {
+      await client.checkFilePreview('C:/work tree', '资料/a #1', kind);
+      const { url, options } = calls.pop();
+      assert.equal(options.method, 'GET');
+      assert.equal(options.headers['X-ACECode-Token'], 'test-only');
+      assert.equal(url.pathname, '/api/' + route);
+      assert.deepEqual(Object.fromEntries(url.searchParams), {
+        cwd: 'C:/work tree', path: '资料/a #1', check_only: '1',
+      });
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });
 
@@ -2176,8 +2220,8 @@ await run('theme management requests keep auth in headers and return ZIP bytes w
 await run('native theme Save As has no request timeout and package download accepts cancellation', async () => {
   const previousFetch = globalThis.fetch, previousTimeout = globalThis.setTimeout, previousClear = globalThis.clearTimeout;
   const timers = [], signals = [];
-  globalThis.setTimeout = (callback, ms) => { timers.push(ms); return timers.length; };
-  globalThis.clearTimeout = () => {};
+  globalThis.setTimeout = requestTimeouts((callback, ms) => { timers.push(ms); return timers.length; });
+  globalThis.clearTimeout = requestClears();
   globalThis.fetch = async (url, options) => {
     signals.push(options.signal);
     if (url.endsWith('/download')) return new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(Object.assign(new Error('cancelled'), { name: 'AbortError' }))));

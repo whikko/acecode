@@ -37,8 +37,7 @@ import {
 import { AgentBrowserAddressBar } from './AgentBrowserAddressBar.jsx';
 import { AgentBrowserMoreMenu } from './AgentBrowserMoreMenu.jsx';
 import { AgentBrowserNewTab } from './AgentBrowserNewTab.jsx';
-import { PageAnnotationPopup, usePageAnnotations } from './PageAnnotations.jsx';
-import { PageAnnotationSendBar } from './PageAnnotationSendBar.jsx';
+import { usePageAnnotations } from './PageAnnotations.jsx';
 import { annotationOutboxFor } from '../lib/annotationOutbox.js';
 import { capturePageAnnotationScreenshot } from '../lib/pageAnnotations.js';
 import { captureRectForRecord, cropAnnotationImages } from '../lib/annotationCapture.js';
@@ -83,17 +82,17 @@ export function AgentBrowserPanel({
   const [state, setState] = useState(INITIAL_STATE);
   const nativePageVisible = agentBrowserShowsNativePage(state);
   const surface = agentBrowserSurfacePresentation(state);
-  const annotations = usePageAnnotations(pageId, state.page_id === pageId ? state.annotations : null);
-  const annotationPageBackground = useMemo(() => {
-    if (!annotations.snapshot?.active) return undefined;
-    const value = String(annotations.snapshot.page_background || '').trim();
-    if (!value) return undefined;
-    const supports = globalThis.CSS?.supports;
-    if (typeof supports === 'function' && !supports.call(globalThis.CSS, 'color', value)) return undefined;
-    return value;
-  }, [annotations.snapshot?.active, annotations.snapshot?.page_background]);
   // 记录归会话（Q33）：页签只把快照上报到会话级待发箱，关掉时降级为 orphan 而不是删除。
   const annotationOutbox = useMemo(() => annotationOutboxFor(sessionId, api), [sessionId, api]);
+  const observeAnnotationsRef = useRef(null);
+  const annotations = usePageAnnotations(pageId, state.page_id === pageId ? state.annotations : null, {
+    sessionId,
+    onSaved: snapshot => observeAnnotationsRef.current?.(snapshot),
+  });
+  // Ctrl+Enter 保存后立刻发送:发送读的是待发箱,要先把刚存的这条报上去。
+  observeAnnotationsRef.current = snapshot => annotationOutbox?.observe({
+    pageId, url: state.url, title: state.title, closed: false, snapshot,
+  });
   useEffect(() => {
     if (!annotationOutbox) return;
     const closed = state.closed === true;
@@ -143,6 +142,9 @@ export function AgentBrowserPanel({
         });
       } catch {
         // 捕获失败只是该条无图，卡片退化为标签 + 文本片段。
+      } finally {
+        // 图截完了，网页里的批注工具条可以重新露出来。
+        if (current()) void annotationsRef.current.captured();
       }
     })();
   }, [pageId, annotationRecordCount]);
@@ -153,7 +155,10 @@ export function AgentBrowserPanel({
     return registerAnnotationEditor(pageId, async (record) => {
       const selected = await selectAgentBrowserPage(pageId);
       if (selected?.ok === false) return selected;
-      return annotationsRef.current.command('edit_record', { record_id: record.id });
+      const edited = await annotationsRef.current.command('edit_record', { record_id: record.id });
+      // 描述框在网页里，要先把键盘焦点交给网页，光标才落得进去。
+      if (edited?.ok === true) void runAgentBrowserBridgeAction('aceDesktop_agentBrowserFocus', pageId);
+      return edited;
     });
   }, [pageId, sessionId, annotations.snapshot?.document_id]);
 
@@ -173,7 +178,7 @@ export function AgentBrowserPanel({
       if (selectedElement && typeof selectedElement === 'object') {
         const context = createAgentBrowserElementContext(selectedElement, event.detail);
         if (context && typeof onAddContext === 'function' && onAddContext(context) !== false) {
-          toast({ kind: 'ok', text: `已将 ${context.label} 添加到聊天` });
+          toast({ kind: 'ok', text: `已引用 ${context.label}` });
         }
       }
     };
@@ -347,7 +352,6 @@ export function AgentBrowserPanel({
         'data-ace-native-interaction',
         'data-ace-native-overlay',
         'data-ace-native-overlay-bleed',
-        'data-ace-native-overlay-square',
         'hidden',
         'style',
       ],
@@ -434,7 +438,7 @@ export function AgentBrowserPanel({
       return;
     }
     if (typeof onAddContext === 'function' && onAddContext(context) !== false) {
-      toast({ kind: 'ok', text: '已将控制台日志添加到聊天' });
+      toast({ kind: 'ok', text: '已引用控制台日志' });
     }
   }, [onAddContext, pageId]);
 
@@ -513,11 +517,11 @@ export function AgentBrowserPanel({
             className={clsx('ace-agent-browser-annotation-toggle', annotations.snapshot.active && 'is-active')}
             disabled={!nativePageVisible || state.element_selection_active || annotations.working}
             aria-pressed={!!annotations.snapshot.active}
-            aria-label={annotations.snapshot.active ? '退出网页批注' : '网页批注'}
-            title={annotations.snapshot.active ? '退出网页批注' : '网页批注'}
+            aria-label={annotations.snapshot.active ? '退出批注' : '批注'}
+            title={annotations.snapshot.active ? '退出批注' : '批注'}
             onClick={() => annotations.command(annotations.snapshot.active ? 'exit' : 'start')}
           >
-            <VsIcon name="chat" size={16} />
+            <VsIcon name="edit" size={16} />
             </button>
           <button
             type="button"
@@ -527,8 +531,8 @@ export function AgentBrowserPanel({
             )}
             disabled={!nativePageVisible || annotations.snapshot.active || annotations.working}
             aria-pressed={state.element_selection_active ? 'true' : 'false'}
-            title={state.element_selection_active ? '停止选择元素 (Esc)' : '将元素添加到聊天'}
-            aria-label="将元素添加到聊天"
+            title={state.element_selection_active ? '停止选择元素 (Esc)' : '引用元素'}
+            aria-label="引用元素"
             onClick={toggleElementSelection}
           >
             <VsIcon name="Inspect" size={17} />
@@ -554,31 +558,7 @@ export function AgentBrowserPanel({
         <div
           ref={viewportRef}
           className="ace-agent-browser-native-viewport"
-          style={annotationPageBackground
-            ? { '--ace-annotation-page-background': annotationPageBackground }
-            : undefined}
         >
-          {nativePageVisible && annotations.snapshot.popup && (
-            <PageAnnotationPopup
-              key={`${pageId}:${annotations.snapshot.document_id}`}
-              snapshot={annotations.snapshot}
-              command={annotations.command}
-              sessionId={sessionId}
-              working={annotations.working}
-              viewportRef={viewportRef}
-              onAnnotationsSaved={(next) => {
-                annotationOutbox?.observe({
-                  pageId,
-                  url: state.url,
-                  title: state.title,
-                  snapshot: next,
-                });
-              }}
-            />
-          )}
-          <PageAnnotationSendBar pageId={pageId} snapshot={annotations.snapshot}
-            api={api} sessionId={sessionId} page={state}
-            command={annotations.command} working={annotations.working} />
           {surface.kind === 'empty' && (
             <AgentBrowserNewTab
               recentFiles={recentFiles}

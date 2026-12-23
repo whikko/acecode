@@ -1,6 +1,5 @@
 #include "web/server_impl.hpp"
 
-#include "session_host/slide_edit_suggestion.hpp"
 #include "slides/chart_parts.hpp"
 #include "slides/deck_edit.hpp"
 #include "slides/deck_merge.hpp"
@@ -12,14 +11,14 @@
 #include "tool/slides_document.hpp"
 #include "utils/base64.hpp"
 #include "utils/sha256.hpp"
+#include "web/document_revision.hpp"
+#include "web/preview_check.hpp"
 
 #include <cstdlib>
-#include <map>
-#include <mutex>
 #include <system_error>
 
 // 幻灯片编辑器的接口(docs/slides.md、docs/daemon-api.md 的 /api/slides)。
-// 多数编辑发生在网页里的引擎;这里读写文件、给字体、把「让 AI 改」转给模型,并做引擎做不了的修改。
+// 多数编辑发生在网页里的引擎;这里读写文件、给字体,并做引擎做不了的修改。
 
 namespace acecode::web {
 using nlohmann::json;
@@ -27,7 +26,6 @@ using nlohmann::json;
 namespace {
 
 constexpr std::size_t kMaxFontFaces = 64;
-constexpr std::size_t kMaxEditRequestBytes = 2 * 1024 * 1024;
 
 std::optional<std::string> edited(const std::string& current, const json& edits, const slides::DeckEditOptions& options,
                                   slides::DeckEditResult& applied, std::string& error) {
@@ -37,39 +35,6 @@ std::optional<std::string> edited(const std::string& current, const json& edits,
     if (applied.ok) return package->save(&error);
     error = applied.error;
     return std::nullopt;
-}
-
-// 页面每两秒问一次「文件变没变」。大小和修改时间没变就不重算内容哈希。
-std::optional<std::string> file_revision(const std::filesystem::path& path) {
-    struct Entry {
-        std::uintmax_t size = 0;
-        std::filesystem::file_time_type modified;
-        std::string revision;
-    };
-    static std::mutex mu;
-    static std::map<std::string, Entry> cache;
-    std::error_code ec;
-    const auto size = std::filesystem::file_size(path, ec);
-    if (ec) return std::nullopt;
-    const auto modified = std::filesystem::last_write_time(path, ec);
-    if (ec) return std::nullopt;
-    const auto key = path_to_utf8(path);
-    {
-        std::lock_guard<std::mutex> lock(mu);
-        const auto found = cache.find(key);
-        if (found != cache.end() && found->second.size == size && found->second.modified == modified) {
-            return found->second.revision;
-        }
-    }
-    const auto revision = sha256_file_hex(path);
-    if (revision.empty()) return std::nullopt;
-    // 刚写过的文件可能在同一个时间刻度里再被写一次,两秒内的结果不缓存。
-    if (std::filesystem::file_time_type::clock::now() - modified > std::chrono::seconds(2)) {
-        std::lock_guard<std::mutex> lock(mu);
-        if (cache.size() > 64) cache.clear();
-        cache[key] = {size, modified, revision};
-    }
-    return revision;
 }
 
 } // namespace
@@ -94,8 +59,6 @@ void WebServer::Impl::register_slides() {
     CROW_ROUTE(app, "/api/slides/playback").methods(crow::HTTPMethod::Options)
     ([this](const crow::request& req) { return cors_preflight(req); });
     CROW_ROUTE(app, "/api/slides/font-file").methods(crow::HTTPMethod::Options)
-    ([this](const crow::request& req) { return cors_preflight(req); });
-    CROW_ROUTE(app, "/api/slides/edit-suggestion").methods(crow::HTTPMethod::Options)
     ([this](const crow::request& req) { return cors_preflight(req); });
 
     const auto respond = [this](const crow::request& req, int status, const json& body) {
@@ -156,7 +119,8 @@ void WebServer::Impl::register_slides() {
         if (auto rejected = require_auth(req)) return std::move(*rejected);
         const auto target = locate(req);
         if (target.status) return respond(req, target.status, {{"error", target.error}});
-        auto bytes = read_slides_file(path_to_utf8(target.path));
+        if (preview_check_only(req)) return with_cors(req, preview_check_passed());
+        auto bytes = read_document_file(path_to_utf8(target.path));
         if (!bytes) return respond(req, 500, {{"error", "io error"}});
         std::string problem;
         std::string font;
@@ -183,7 +147,7 @@ void WebServer::Impl::register_slides() {
         if (auto rejected = require_auth(req)) return std::move(*rejected);
         const auto target = locate(req);
         if (target.status) return respond(req, target.status, {{"error", target.error}});
-        const auto revision = file_revision(target.path);
+        const auto revision = document_revision(target.path);
         if (!revision) return respond(req, 500, {{"error", "io error"}});
         return respond(req, 200, {{"revision", *revision}});
     });
@@ -229,7 +193,7 @@ void WebServer::Impl::register_slides() {
             const auto target = resolve_editable_path(cwd.c_str(), file.c_str(), allowed_file_cwds());
             if (!std::holds_alternative<std::filesystem::path>(target)) return respond(req, 403, {{"error", "this folder is not writable here"}});
             const auto path = path_to_utf8(std::get<std::filesystem::path>(target));
-            const auto created = create_slides_file(path, bytes);
+            const auto created = create_document_file(path, bytes);
             if (created.status == SlidesUpdate::Status::Conflict) continue;
             if (!created.written) break;
             return respond(req, 200, {{"path", file}, {"revision", created.revision}});
@@ -346,7 +310,7 @@ void WebServer::Impl::register_slides() {
         const auto target = locate(req);
         if (target.status) return respond(req, target.status, {{"error", target.error}});
         const char* part = req.url_params.get("part");
-        const auto bytes = read_slides_file(path_to_utf8(target.path));
+        const auto bytes = read_document_file(path_to_utf8(target.path));
         const auto package = bytes ? slides::PptxPackage::open(*bytes) : nullptr;
         const auto raw = package && part ? package->read(part) : std::nullopt;
         std::string error;
@@ -367,7 +331,7 @@ void WebServer::Impl::register_slides() {
         if (auto rejected = require_auth(req)) return std::move(*rejected);
         const auto target = locate(req);
         if (target.status) return respond(req, target.status, {{"error", target.error}});
-        const auto bytes = read_slides_file(path_to_utf8(target.path));
+        const auto bytes = read_document_file(path_to_utf8(target.path));
         const auto package = bytes ? slides::PptxPackage::open(*bytes) : nullptr;
         if (!package) return respond(req, 404, {{"error", "presentation not found"}});
         json list = json::array();
@@ -387,7 +351,7 @@ void WebServer::Impl::register_slides() {
         if (auto rejected = require_auth(req)) return std::move(*rejected);
         const auto target = locate(req);
         if (target.status) return respond(req, target.status, {{"error", target.error}});
-        const auto bytes = read_slides_file(path_to_utf8(target.path));
+        const auto bytes = read_document_file(path_to_utf8(target.path));
         const auto package = bytes ? slides::PptxPackage::open(*bytes) : nullptr;
         if (!package) return respond(req, 415, {{"error", "unreadable presentation"}});
         return respond(req, 200, {{"revision", sha256_hex(*bytes)}, {"slides", slides::deck_playback(*package)}});
@@ -442,42 +406,6 @@ void WebServer::Impl::register_slides() {
         r.add_header("Cache-Control", "private, max-age=86400");
         r.add_header("X-Content-Type-Options", "nosniff");
         return with_cors(req, std::move(r));
-    });
-
-    // {session_id?, slide, selected, request} → {text}:text 是模型回的修改指令,页面解析后让用户确认。
-    CROW_ROUTE(app, "/api/slides/edit-suggestion").methods(crow::HTTPMethod::POST)
-    ([this, respond](const crow::request& req) {
-        if (auto rejected = require_auth(req)) return std::move(*rejected);
-        if (req.body.size() > kMaxEditRequestBytes) return respond(req, 413, {{"error", "slide is too large"}});
-        const auto body = json::parse(req.body, nullptr, false);
-        if (!body.is_object() || !body.contains("slide") || !body["slide"].is_object() ||
-            !body.contains("request") || !body["request"].is_string() ||
-            body["request"].get_ref<const std::string&>().empty()) {
-            return respond(req, 400, {{"error", "slide and request required"}});
-        }
-        if (!deps.app_config) return respond(req, 503, {{"error", "configuration unavailable"}});
-        std::string model;
-        if (body.contains("session_id") && body["session_id"].is_string() && deps.session_registry) {
-            const auto entry = deps.session_registry->acquire(body["session_id"].get<std::string>());
-            if (entry && entry->model_binding) model = entry->model_binding->state_snapshot().name;
-        }
-        AppConfig config;
-        {
-            std::shared_lock<std::shared_mutex> lock(app_config_mu);
-            config = *deps.app_config;
-        }
-        const json input{{"slide", body["slide"]},
-                         {"selected", body.contains("selected") ? body["selected"] : json::array()},
-                         {"request", body["request"]}};
-        SlideEditSuggestion result;
-        try {
-            result = suggest_slide_edit(config, model, input);
-        } catch (const std::exception& e) {
-            LOG_WARN(std::string("[slides] edit suggestion threw: ") + e.what());
-            result.error = "the model request failed";
-        }
-        if (!result.error.empty()) return respond(req, 502, {{"error", result.error}});
-        return respond(req, 200, {{"text", result.text}});
     });
 }
 

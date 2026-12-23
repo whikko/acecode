@@ -182,6 +182,7 @@ function ComposerSelectionCard({
       <SelectionAnnotationBadge
         number={presentation.annotationNumber}
         annotations={presentation.annotations}
+        label={presentation.annotationLabel}
         compact
       />
     </div>
@@ -265,7 +266,8 @@ export const InputBar = forwardRef(function InputBar({
   valueRef.current = value;
   const [histPtr, setHistPtr] = useState(-1);
   const [editedSinceHistory, setEditedSinceHistory] = useState(false);
-  const [dropdownClosed, setDropdownClosed] = useState(false); // Esc 关闭后,直到首段变化或重新输入 / 才重开
+  const [composerFocused, setComposerFocused] = useState(false);
+  const [dismissedCommand, setDismissedCommand] = useState(null);
   const [capabilityOpen, setCapabilityOpen] = useState(false);
   const [expertSubmenuOpen, setExpertSubmenuOpen] = useState(false);
   const [expertSubmenuPosition, setExpertSubmenuPosition] = useState(null);
@@ -584,17 +586,26 @@ export const InputBar = forwardRef(function InputBar({
     event.which === 229
   );
 
-  // 触发条件:value 非空、首字符 /、整段无空白
   const composerSelectionCollapsed = isComposerCompletionSelectionCollapsed(composerSelection);
-  const commandQuery = composerSelectionCollapsed ? commandQueryAtCursor(value, composerSelection.end) : null;
+  const commandQuery = composerFocused && composerSelectionCollapsed
+    ? commandQueryAtCursor(value, composerSelection.end) : null;
   const commandItems = commandQuery?.leading ? commands : commands.filter((item) => item.kind === 'skill');
-  const showDropdownRaw = !!commandQuery;
-  const showDropdown = showDropdownRaw && !dropdownClosed && !composerComposing && commandItems.length > 0;
+  const dropdownClosed = dismissedCommand?.syncKey === composerSyncKey
+    && dismissedCommand.begin === commandQuery?.begin && dismissedCommand.trigger === commandQuery?.trigger;
+  const showDropdownRaw = !!commandQuery && !dropdownClosed;
+  const showDropdown = showDropdownRaw && !composerComposing && commandItems.length > 0;
 
-  // value 变化:首段不再是 / 时复位 dropdownClosed,允许下次重新出现
+  // 关闭的是当前草稿里的这个触发符。移动光标、选区变化或失焦都不应撤销关闭。
+  const closeCommandDropdown = useStableCallback(() => {
+    if (!commandQuery) return;
+    setDismissedCommand({ syncKey: composerSyncKey, begin: commandQuery.begin, trigger: commandQuery.trigger });
+  });
   useEffect(() => {
-    if (!showDropdownRaw) setDropdownClosed(false);
-  }, [showDropdownRaw]);
+    if (dismissedCommand && (dismissedCommand.syncKey !== composerSyncKey
+        || value[dismissedCommand.begin] !== dismissedCommand.trigger)) {
+      setDismissedCommand(null);
+    }
+  }, [composerSyncKey, dismissedCommand, value]);
 
   // 斜杠菜单从关闭→打开时重新拉一次 /api/commands:后端按 session cwd 当场扫盘,
   // 这样会话进行中(比如 agent 用 skill-creator)新写到磁盘的 skill 不必刷新页面
@@ -618,7 +629,7 @@ export const InputBar = forwardRef(function InputBar({
       cursor = selectedGoal ? 0 : item.name.length + 2;
     }
     setEditedSinceHistory(true);
-    setDropdownClosed(true);
+    closeCommandDropdown();
     requestAnimationFrame(() => {
       const el = ta.current;
       if (el) {
@@ -652,7 +663,7 @@ export const InputBar = forwardRef(function InputBar({
     if (!isControlled) updateValue('', composerContentFromText(''), undefined, { goalMode: false });
     setHistPtr(-1);
     setEditedSinceHistory(false);
-    setDropdownClosed(false);
+    setDismissedCommand(null);
     mentionGenerationRef.current += 1;
     setPathMention(null);
     requestAnimationFrame(() => ta.current?.focus());
@@ -851,8 +862,8 @@ export const InputBar = forwardRef(function InputBar({
     return () => window.removeEventListener(SESSION_REFERENCE_DROP_EVENT, onDrop);
   }, [currentSessionId, sessionReferenceDropEnabled, t]);
 
-  // 右侧文件树里的行拖到本输入框(或多选后右键「添加到会话」):在光标处插入 @路径 引用,
-  // 一次可以是多个;效果同逐个「添加到会话」。
+  // 右侧文件树里的行拖到本输入框(或多选后右键「引用」):在光标处插入 @路径 引用,
+  // 一次可以是多个;效果同逐个「引用」。
   const acceptFileTreeDrop = useStableCallback((event) => {
     const detail = event.detail;
     if (disabled || !detail || detail.handled || detail.kind !== 'composer') return;
@@ -1676,7 +1687,7 @@ export const InputBar = forwardRef(function InputBar({
   const submitControls = (
     <>
     {speech.available && <SpeechMicrophoneButton speech={speech} disabled={disabled || submitting || composerComposing}
-      onBeforeStart={() => { setCapabilityOpen(false); setDropdownClosed(true); }} />}
+      onBeforeStart={() => { setCapabilityOpen(false); closeCommandDropdown(); }} />}
     <ComposerActionButton
       actionState={actionState}
       stopping={stopping}
@@ -1748,7 +1759,7 @@ export const InputBar = forwardRef(function InputBar({
             items={commandItems}
             query={commandQuery?.query || ''}
             onSelect={handleSelectCommand}
-            onClose={() => setDropdownClosed(true)}
+            onClose={closeCommandDropdown}
           />
         )}
         {imageAttachments.length > 0 && (
@@ -1875,7 +1886,14 @@ export const InputBar = forwardRef(function InputBar({
             })}
           </div>
         )}
-        <div className={clsx('relative', isHero && 'ace-inputbar-hero-editor')}>
+        <div
+          className={clsx('relative', isHero && 'ace-inputbar-hero-editor')}
+          onFocus={() => setComposerFocused(true)}
+          onBlur={() => {
+            if (showDropdown) closeCommandDropdown();
+            setComposerFocused(false);
+          }}
+        >
           <RichComposer
             aria-label={ariaLabel || placeholder}
             aria-description={ghostPrompt ? `${ghostPrompt} ${t('按 Tab 接受推荐，按 Esc 忽略')}` : undefined}

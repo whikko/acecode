@@ -1,5 +1,5 @@
 // 文件详情里的幻灯片编辑器(docs/slides.md)。桌面版里工作区内的 .pptx 可以直接改,其它情况只读显示。
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import '../../styles/slide-editor.css';
 import { CONTEXT_MENU_DELEGATE_EVENT, openDesktopContextMenu } from '../../lib/desktopContextMenu.js';
 import { getToken } from '../../lib/auth.js';
@@ -8,17 +8,15 @@ import { isWindowsRedoKey } from '../../lib/htmlPageFrame.js';
 import {
   canGroup, canPaste, canUngroup, copySelection, cutSelection, duplicate, group, isSlideClipboard, paste, replacePicture, selectedMember, ungroup,
 } from '../../lib/slides/actions.js';
-import { rectBounds, shapeRect, unionRects } from '../../lib/slides/geometry.js';
-import { allShapes } from '../../lib/slides/versions.js';
+import { selectionAnnotationPresentationMap } from '../../lib/selectionChatContext.js';
 import { pinSlideSelection } from '../../lib/slides/selectionContext.js';
 import { showSource } from '../../lib/slides/showSource.js';
 import { slideDocuments } from '../../lib/slides/slideDocuments.js';
 import { isDismissShortcut, isMacShortcutHost, isShortcut } from '../../lib/shortcutBindings.js';
 import { useWorkbenchState } from '../../lib/useWorkbenchState.js';
-import { VsIcon } from '../Icon.jsx';
 import { toast } from '../Toast.jsx';
 import { SlideChartDialog } from './SlideChartDialog.jsx';
-import { SlideButton, SlidePopover } from './SlideControls.jsx';
+import { SlideButton } from './SlideControls.jsx';
 import { SlideInsert } from './SlideInsert.jsx';
 import { SlideInspector } from './SlideInspector.jsx';
 import { SlideRail } from './SlideRail.jsx';
@@ -62,7 +60,7 @@ async function readPicture(file) {
   return { name: file.name, contentType: file.type, base64: url.slice(url.indexOf(',') + 1), width, height };
 }
 
-export default function SlideEditor({ api, cwd, path, sourcePath, owner, sessionId, reloadRevision = 0, renderMenu }) {
+export default function SlideEditor({ api, cwd, path, sourcePath, owner, contexts, reloadRevision = 0, renderMenu }) {
   const [lease, setLease] = useState(null);
   useEffect(() => {
     const next = slideDocuments.acquire(api, cwd, path);
@@ -73,12 +71,12 @@ export default function SlideEditor({ api, cwd, path, sourcePath, owner, session
     return <div className="ace-empty-state">{renderMenu()}加载中...</div>;
   }
   return (
-    <SlideEditorView store={lease.store} sourcePath={sourcePath} owner={owner} sessionId={sessionId}
+    <SlideEditorView store={lease.store} sourcePath={sourcePath} owner={owner} contexts={contexts}
       reloadRevision={reloadRevision} renderMenu={renderMenu} />
   );
 }
 
-function SlideEditorView({ store, sourcePath, owner, sessionId, reloadRevision, renderMenu }) {
+function SlideEditorView({ store, sourcePath, owner, contexts, reloadRevision, renderMenu }) {
   useSyncExternalStore(store.subscribe, store.getVersion, store.getVersion);
   const rootRef = useRef(null);
   const replaceRef = useRef(null);
@@ -87,11 +85,11 @@ function SlideEditorView({ store, sourcePath, owner, sessionId, reloadRevision, 
   const [notesOpen, setNotesOpen] = useWorkbenchState(owner, 'slideNotesOpen', false);
   const [inspectorOpen, setInspectorOpen] = useWorkbenchState(owner, 'slideInspectorOpen', false);
   const [zoom, setZoom] = useState(1);
-  const [asking, setAsking] = useState(''); // 浮动工具栏正在写什么:'ai' 或 'note'
+  const [noting, setNoting] = useState(false); // 浮动工具栏正在写批注
   const [cropping, setCropping] = useState(false);
   const [chart, setChart] = useState(null); // 正在改数据的图表
   const [show, setShow] = useState(null); // 正在放映:{ source, start, welcome }
-  const [pins, setPins] = useState([]); // 写过的批注:{ number, note, part, shapes, ids, generation },AI 改过文件后清掉
+  const notes = useMemo(() => selectionAnnotationPresentationMap(contexts), [contexts]);
   const ready = store.status === 'ready';
   const generation = ready ? store.generation : 0;
 
@@ -111,22 +109,12 @@ function SlideEditorView({ store, sourcePath, owner, sessionId, reloadRevision, 
   }, [store, reloadRevision]);
 
   const selectionKey = store.selection.join();
-  useEffect(() => { setAsking(''); setCropping(false); }, [selectionKey, slideIndex]);
-  const answered = ready && !!store.outside;
-  useEffect(() => { if (answered) setPins([]); }, [answered]);
+  useEffect(() => { setNoting(false); setCropping(false); }, [selectionKey, slideIndex]);
 
-  const addToChat = (note = '') => {
-    if (pinSlideSelection(store, sourcePath || store.path, note)) return true;
-    toast({ kind: 'err', text: '输入框当前不可用' });
-    return false;
-  };
-  // 批注连同所指的内容放进对话输入框;可以连着批好几处,一起发。
+  // 选中的内容连同批注放进对话输入框,批注可以不写;可以连着批好几处,一起发。
   const annotate = (note) => {
-    const place = store.describePlace();
-    const ids = store.selection;
-    if (!addToChat(note)) return;
-    setPins((list) => [...list, { ...place, ids, generation: store.generation, number: (list.at(-1)?.number ?? 0) + 1, note }]);
-    store.select([]);
+    if (pinSlideSelection(store, sourcePath || store.path, note)) store.select([]);
+    else toast({ kind: 'err', text: '输入框当前不可用' });
   };
 
   // 先存好再放:动画从文件里读,观众窗口打开的也是文件。没存上也照样放,只是刚改的那点动画不准。
@@ -168,11 +156,9 @@ function SlideEditorView({ store, sourcePath, owner, sessionId, reloadRevision, 
               ? [{ id: 'slide_delete', label: '删除页面', group: 'slides-delete', onSelect: () => store.deleteSlide(index) }] : []),
           );
         }
-      } else if (detail.target?.closest?.('[data-slide-stage]') && store.selection.length && store.editable && !store.review) {
+      } else if (detail.target?.closest?.('[data-slide-stage]') && store.selection.length && store.editable) {
         items.push(
-          { id: 'slide_ai', label: '让 AI 改', group: 'slide-ai', onSelect: () => setAsking('ai') },
-          { id: 'slide_note', label: '批注', group: 'slide-ai', onSelect: () => setAsking('note') },
-          { id: 'slide_chat', label: '加入对话', group: 'slide-ai', onSelect: () => addToChat() },
+          { id: 'slide_note', label: '添加批注', group: 'slide-note', onSelect: () => setNoting(true) },
           ...(selectedMember(store) ? [] : [
             { id: 'slide_copy', label: '复制一份', group: 'slide-copy', onSelect: () => { void duplicate(store); } },
             ...(canGroup(store.selectedShapes) ? [{ id: 'slide_group', label: '组合', group: 'slide-copy', onSelect: () => { void group(store); } }] : []),
@@ -204,7 +190,7 @@ function SlideEditorView({ store, sourcePath, owner, sessionId, reloadRevision, 
   }
   if (!ready) return <div className="ace-empty-state">{renderMenu()}加载中...</div>;
 
-  const { review, editable } = store;
+  const { editable } = store;
   const total = store.snapshot.slides.length;
 
   // 只在焦点落在编辑器里时才收到按键,不抢输入框和其它面板的。
@@ -226,11 +212,6 @@ function SlideEditorView({ store, sourcePath, owner, sessionId, reloadRevision, 
     };
     const command = event.ctrlKey || event.metaKey;
     const key = event.key.toLowerCase();
-    if (review) {
-      if (event.key === 'Enter') run(() => store.settleReview(true));
-      else if (isDismissShortcut(event)) run(() => store.settleReview(false));
-      return;
-    }
     const history = editingHistoryAction(event.nativeEvent);
     if (editable && (history || isWindowsRedoKey(event.nativeEvent, isMacShortcutHost()))) {
       run(() => { if (history === 'undo') store.undo(); else if (history !== 'ignore') store.redo(); });
@@ -244,7 +225,7 @@ function SlideEditorView({ store, sourcePath, owner, sessionId, reloadRevision, 
       return;
     }
     if (!editable) return;
-    if (command && key === 'k') { run(() => { store.endTextEdit(); setAsking('ai'); }); return; }
+    if (command && key === 'k') { run(() => { store.endTextEdit(); setNoting(true); }); return; }
     if (command && !event.shiftKey && !event.altKey && ['b', 'i', 'u'].includes(key)) {
       const format = store.textFormat();
       if (format) {
@@ -278,14 +259,14 @@ function SlideEditorView({ store, sourcePath, owner, sessionId, reloadRevision, 
   // 复制、剪切、粘贴走浏览器自己的剪贴板事件:贴进来的可能是图片、文字,也可能是刚才复制的形状。
   const inField = (event) => !!event.target.closest?.('input, textarea');
   const onCopy = (event, cut = false) => {
-    if (!editable || inField(event) || store.review || selectedMember(store)) return;
+    if (!editable || inField(event) || selectedMember(store)) return;
     const token = (cut ? cutSelection : copySelection)(store);
     if (!token) return;
     event.preventDefault();
     event.clipboardData.setData('text/plain', token);
   };
   const onPaste = (event) => {
-    if (!editable || inField(event) || store.review) return;
+    if (!editable || inField(event)) return;
     const picture = [...event.clipboardData.files].find((file) => /^image\/(png|jpeg|gif)$/.test(file.type));
     const text = event.clipboardData.getData('text/plain');
     if (!picture && !text.trim()) return;
@@ -303,13 +284,8 @@ function SlideEditorView({ store, sourcePath, owner, sessionId, reloadRevision, 
       toast({ kind: 'err', text: '这张图片无法插入' });
     }
   };
-  // 整份重新读过之后页面上的 id 会变,改按文件里的编号找。
-  const shownPins = pins.flatMap((pin) => {
-    const same = pin.generation === store.generation;
-    if (!same && pin.part !== store.slide.sourcePartPath) return [];
-    const rects = allShapes(store.slide).filter((shape) => (same ? pin.ids.includes(shape.id) : pin.shapes.includes(shape.sourceId))).map((shape) => rectBounds(shapeRect(shape)));
-    return rects.length ? [{ ...pin, rect: unionRects(rects) }] : [];
-  });
+  // 编号与输入框里的引用卡片相同;卡片去掉了就不再画。
+  const pins = store.pinnedPlaces().flatMap(({ key, rects }) => (notes.has(key) ? [{ id: key, rects, ...notes.get(key) }] : []));
   const menuActions = [
     { label: '缩小', icon: 'ZoomOut', disabled: zoom <= MIN_ZOOM, onSelect: () => setZoom((value) => Math.max(MIN_ZOOM, value / ZOOM_STEP)) },
     { label: '放大', icon: 'ZoomIn', disabled: zoom >= MAX_ZOOM, onSelect: () => setZoom((value) => Math.min(MAX_ZOOM, value * ZOOM_STEP)) },
@@ -348,37 +324,10 @@ function SlideEditorView({ store, sourcePath, owner, sessionId, reloadRevision, 
         <SlideRail store={store} />
         <div className="ace-slide-main">
           <div className="ace-slide-canvas">
-            <SlideStage store={store} zoom={zoom} onZoomChange={setZoom} asking={asking} onAskingChange={setAsking}
-              onAsk={(text, kind) => { if (kind === 'note') annotate(text); else void store.askAi(text, sessionId); }}
-              cropping={cropping} onCroppingChange={setCropping} onEditChart={setChart} onReplacePicture={() => replaceRef.current.click()}
-              pins={shownPins} />
-            {review && (
-              <div className="ace-slide-notice is-bottom" role="region" aria-label="AI 的修改">
-                <VsIcon name="AiEdit" size={16} />
-                <p>{review.note}</p>
-                {review.items.length > 1 && (
-                  <SlidePopover label="逐条取舍" width={280} trigger={`${review.items.filter((item) => item.on).length} / ${review.items.length}`}>
-                    {() => (
-                      <div className="ace-slide-checks">
-                        {review.items.map((item, i) => (
-                          <label key={i}>
-                            <input type="checkbox" checked={item.on} onChange={() => store.toggleReviewItem(i)} />
-                            <span>{item.name}</span><em>{item.about}</em>
-                          </label>
-                        ))}
-                      </div>
-                    )}
-                  </SlidePopover>
-                )}
-                <div className="ace-slide-compare">
-                  <button type="button" aria-pressed={!review.showAfter} onClick={() => store.showReview(false)}>修改前</button>
-                  <button type="button" aria-pressed={review.showAfter} onClick={() => store.showReview(true)}>修改后</button>
-                </div>
-                <button type="button" className="ace-slide-plain" onClick={() => store.settleReview(false)}>放弃</button>
-                <button type="button" className="ace-slide-primary" onClick={() => store.settleReview(true)}>保留</button>
-              </div>
-            )}
-            {store.outside && !review && (
+            <SlideStage store={store} zoom={zoom} onZoomChange={setZoom} noting={noting} onNotingChange={setNoting}
+              onAnnotate={annotate} cropping={cropping} onCroppingChange={setCropping} onEditChart={setChart} onReplacePicture={() => replaceRef.current.click()}
+              pins={pins} />
+            {store.outside && (
               <div className="ace-slide-notice is-bottom" role="region" aria-label="刚被修改">
                 <p>{outsideLabel(store.outside.slides)}</p>
                 <div className="ace-slide-compare">
@@ -387,13 +336,6 @@ function SlideEditorView({ store, sourcePath, owner, sessionId, reloadRevision, 
                 </div>
                 {editable && <button type="button" className="ace-slide-plain" onClick={() => store.revertOutside()}>退回</button>}
                 <SlideButton icon="Close" label="关闭" onClick={() => store.dismissOutside()} />
-              </div>
-            )}
-            {store.aiJob && (
-              <div className="ace-slide-notice is-bottom" role="status">
-                <span className="ace-slide-spinner" />
-                <p>{store.aiJob.request}</p>
-                <button type="button" className="ace-slide-plain" onClick={() => store.cancelAi()}>取消</button>
               </div>
             )}
             {store.conflict ? (

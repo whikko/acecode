@@ -1,11 +1,13 @@
 // routes_files.cpp — Route registrations extracted from server.cpp
 #include "web/server_impl.hpp"
+#include "web/preview_check.hpp"
 #include "skills/skill_init.hpp"
 #include "config/config.hpp"
 #include "tool/mtime_tracker.hpp"
 #include "tool/text_file_errors.hpp"
 #include "tool/safe_text_write.hpp"
 #include "utils/url_encoding.hpp"
+#include "utils/utf8_path.hpp"
 
 namespace acecode::web {
 
@@ -153,10 +155,12 @@ void WebServer::Impl::register_files() {
             }
             auto abs_file = std::get<std::filesystem::path>(validated);
 
-            auto content = read_file_content(abs_file);
+            const bool check_only = preview_check_only(req);
+            auto content = read_file_content(abs_file, check_only);
             if (std::holds_alternative<FileError>(content)) {
                 return error_response(req, std::get<FileError>(content));
             }
+            if (check_only) return with_cors(req, preview_check_passed());
             crow::response r(std::get<std::string>(content));
             r.add_header("Content-Type", "text/plain; charset=utf-8");
             r.add_header("Cache-Control", "no-cache");
@@ -223,12 +227,14 @@ void WebServer::Impl::register_files() {
                 return error_response(req, std::get<FileError>(validated));
             }
             const auto abs_file = std::get<std::filesystem::path>(validated);
+            // 只给下面几个 stat 用;读写走的是同一套文本文件函数,它们自己处理超长路径。
+            const auto file_io = long_path_for_io(abs_file);
             std::error_code ec;
-            if (!std::filesystem::exists(abs_file, ec) || ec ||
-                std::filesystem::is_directory(abs_file, ec)) {
+            if (!std::filesystem::exists(file_io, ec) || ec ||
+                std::filesystem::is_directory(file_io, ec)) {
                 return editable_error_response(req, 404, "not found");
             }
-            const auto size = std::filesystem::file_size(abs_file, ec);
+            const auto size = std::filesystem::file_size(file_io, ec);
             constexpr std::uint64_t kMaxEditableBytes = 5ull * 1024 * 1024;
             if (ec) {
                 return editable_error_response(req, 500, "io error", ec.message());
@@ -243,6 +249,7 @@ void WebServer::Impl::register_files() {
             if (!decoded.success) {
                 return editable_error_response(req, 415, "unsafe text", decoded.error);
             }
+            if (preview_check_only(req)) return with_cors(req, preview_check_passed());
 
             crow::response r(editable_text_payload(decoded.buffer).dump());
             r.add_header("Content-Type", "application/json");
@@ -290,12 +297,13 @@ void WebServer::Impl::register_files() {
                 return error_response(req, std::get<FileError>(validated));
             }
             const auto abs_file = std::get<std::filesystem::path>(validated);
+            const auto file_io = long_path_for_io(abs_file);
             std::error_code ec;
-            if (!std::filesystem::exists(abs_file, ec) || ec ||
-                std::filesystem::is_directory(abs_file, ec)) {
+            if (!std::filesystem::exists(file_io, ec) || ec ||
+                std::filesystem::is_directory(file_io, ec)) {
                 return editable_error_response(req, 404, "not found");
             }
-            const auto current_size = std::filesystem::file_size(abs_file, ec);
+            const auto current_size = std::filesystem::file_size(file_io, ec);
             if (ec) {
                 return editable_error_response(req, 500, "io error", ec.message());
             }
@@ -373,13 +381,14 @@ void WebServer::Impl::register_files() {
                 return error_response(req, std::get<FileError>(validated));
             }
             const auto source = std::get<std::filesystem::path>(validated);
+            const auto source_io = long_path_for_io(source);
             std::error_code ec;
-            if (!std::filesystem::is_regular_file(source, ec) || ec) {
+            if (!std::filesystem::is_regular_file(source_io, ec) || ec) {
                 return respond(404, {{"error", "source file not found"}});
             }
             // Check readability before showing a dialog; do not retain a file handle
             // while waiting for the user's choice.
-            if (!std::ifstream(source, std::ios::binary)) {
+            if (!std::ifstream(source_io, std::ios::binary)) {
                 return respond(500, {{"error", "failed to open file"}});
             }
             const auto picked = deps.native_file_save_picker(path_to_utf8(source.filename()));
@@ -388,15 +397,16 @@ void WebServer::Impl::register_files() {
                 return respond(200, {{"ok", true}, {"cancelled", true}});
             }
             const auto destination = path_from_utf8(*picked.path);
+            const auto destination_io = long_path_for_io(destination);
             if (!destination.is_absolute() || destination.filename().empty() ||
-                !std::filesystem::is_directory(destination.parent_path(), ec) || ec) {
+                !std::filesystem::is_directory(long_path_for_io(destination.parent_path()), ec) || ec) {
                 return respond(400, {{"error", "destination directory unavailable"}});
             }
             ec.clear();
-            const bool same_file = std::filesystem::equivalent(source, destination, ec);
+            const bool same_file = std::filesystem::equivalent(source_io, destination_io, ec);
             if (!same_file) {
                 ec.clear();
-                std::filesystem::copy_file(source, destination,
+                std::filesystem::copy_file(source_io, destination_io,
                     std::filesystem::copy_options::overwrite_existing, ec);
                 if (ec) return respond(500, {{"error", "unable to save file"}, {"detail", ec.message()}});
             }
@@ -435,7 +445,7 @@ void WebServer::Impl::register_files() {
             if (std::holds_alternative<FileError>(validated)) {
                 return error_response(req, std::get<FileError>(validated));
             }
-            auto abs_file = std::get<std::filesystem::path>(validated);
+            auto abs_file = long_path_for_io(std::get<std::filesystem::path>(validated));
 
             std::error_code ec;
             if (!std::filesystem::exists(abs_file, ec) || ec) {
@@ -461,6 +471,7 @@ void WebServer::Impl::register_files() {
             if (!in) {
                 return error_response(req, FileError{FileErrorKind::IoError, 0, "failed to open file"});
             }
+            if (preview_check_only(req)) return with_cors(req, preview_check_passed());
             std::string body((std::istreambuf_iterator<char>(in)),
                              std::istreambuf_iterator<char>());
             if (!in.good() && !in.eof()) {
@@ -573,9 +584,14 @@ void WebServer::Impl::register_skills() {
                 } else {
                     ws = compatibility_workspace();
                 }
-                std::shared_lock<std::shared_mutex> config_lock(app_config_mu);
-                arr = build_skills_payload(*deps.app_config, ws->cwd,
-                                           deps.skill_usage_store);
+                // 扫描技能目录要读磁盘,技能多的时候不短,不能在配置锁里做:持共享锁
+                // 期间只要有一个写配置的请求在等,后面所有读配置的请求都排在它后面。
+                AppConfig config;
+                {
+                    std::shared_lock<std::shared_mutex> config_lock(app_config_mu);
+                    config = *deps.app_config;
+                }
+                arr = build_skills_payload(config, ws->cwd, deps.skill_usage_store);
             }
             crow::response r(arr.dump());
             r.add_header("Content-Type", "application/json");
@@ -689,11 +705,14 @@ void WebServer::Impl::register_commands() {
             }
             SkillRegistry empty_registry;
             const auto& registry = deps.skill_registry ? *deps.skill_registry : empty_registry;
-            json payload;
-            {
+            // 同上:先拷配置,读技能目录放到配置锁外面。
+            std::optional<AppConfig> config;
+            if (deps.app_config) {
                 std::shared_lock<std::shared_mutex> config_lock(app_config_mu);
-                payload = build_commands_payload(registry, workspace_cwd, deps.app_config);
+                config = *deps.app_config;
             }
+            const json payload =
+                build_commands_payload(registry, workspace_cwd, config ? &*config : nullptr);
             crow::response r(payload.dump());
             r.add_header("Content-Type", "application/json");
             return with_cors(req, std::move(r));

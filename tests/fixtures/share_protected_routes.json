@@ -369,6 +369,30 @@
   },
   {
     "method": "GET",
+    "path": "/api/documents/document"
+  },
+  {
+    "method": "GET",
+    "path": "/api/documents/revision"
+  },
+  {
+    "method": "GET",
+    "path": "/api/documents/outline"
+  },
+  {
+    "method": "GET",
+    "path": "/api/documents/workbook"
+  },
+  {
+    "method": "POST",
+    "path": "/api/documents/edit"
+  },
+  {
+    "method": "POST",
+    "path": "/api/documents/undo"
+  },
+  {
+    "method": "GET",
     "path": "/api/slides/document"
   },
   {
@@ -414,10 +438,6 @@
   {
     "method": "GET",
     "path": "/api/slides/font-file"
-  },
-  {
-    "method": "POST",
-    "path": "/api/slides/edit-suggestion"
   },
   {
     "method": "GET",

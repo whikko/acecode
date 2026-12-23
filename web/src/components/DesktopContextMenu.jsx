@@ -23,6 +23,7 @@ import {
 import { exportMermaidAsset } from '../lib/mermaidExport.js';
 import { saveFileAs, readFileActionText } from '../lib/fileActions.js';
 import { submenuPosition } from '../lib/submenuPosition.js';
+import { selectionPointerViewportRect } from '../lib/selectionActionPopover.js';
 import { selectionContextFromWindowSelection } from '../lib/selectionChatContext.js';
 import { copyImageToSystemClipboard, copyTextToSystemClipboard } from '../lib/systemClipboard.js';
 import { isDesktopShell, isWebappCompat } from '../lib/desktopShellMode.js';
@@ -85,9 +86,9 @@ const ACTION_LABELS = {
   [DESKTOP_CONTEXT_ACTIONS.COPY_ABSOLUTE_PATH]: '复制绝对路径',
   [DESKTOP_CONTEXT_ACTIONS.COPY_FILE_NAME]: '复制文件名',
   [DESKTOP_CONTEXT_ACTIONS.COPY_SUBMENU]: '复制',
-  [DESKTOP_CONTEXT_ACTIONS.ADD_FILE_CONTEXT]: '添加到会话',
-  [DESKTOP_CONTEXT_ACTIONS.ADD_DIRECTORY_CONTEXT]: '添加到会话',
-  [DESKTOP_CONTEXT_ACTIONS.ADD_SELECTION_CONTEXT]: '引用到聊天',
+  [DESKTOP_CONTEXT_ACTIONS.ADD_FILE_CONTEXT]: '引用',
+  [DESKTOP_CONTEXT_ACTIONS.ADD_DIRECTORY_CONTEXT]: '引用',
+  [DESKTOP_CONTEXT_ACTIONS.ANNOTATE_SELECTION]: '添加批注',
   [DESKTOP_CONTEXT_ACTIONS.TOGGLE_PREVIEW_PRESENTATION]: '全屏演示',
   [DESKTOP_CONTEXT_ACTIONS.REFRESH_FILE_TREE]: '刷新文件树',
   [DESKTOP_CONTEXT_ACTIONS.EXPAND_DIRECTORY]: '展开目录',
@@ -207,6 +208,10 @@ function insertTextIntoEditable(editable, text, richComposerSelection = null) {
   if (insertRichComposerContextText(editable, text, richComposerSelection)) return;
   if (richComposerRootFromTarget(editable)) return;
   editable.focus();
+  // 自己处理粘贴的输入区(Word 预览的段落)收到的与按 Ctrl+V 一样。
+  const clipboardData = new DataTransfer();
+  clipboardData.setData('text/plain', text);
+  if (!editable.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))) return;
   document.execCommand('insertText', false, text);
 }
 
@@ -296,7 +301,7 @@ async function runAction(
   rememberedText = '',
   rememberedSelectionContext = null,
   rememberedRichComposerSelection = null,
-  { allowNativeActions = false } = {},
+  { allowNativeActions = false, point = null } = {},
 ) {
   const action = typeof item === 'string' ? item : item?.id;
   const actionTarget = typeof item === 'object' ? item.target : null;
@@ -412,10 +417,11 @@ async function runAction(
     case DESKTOP_CONTEXT_ACTIONS.EXPORT_MERMAID_SOURCE:
       await exportMermaidWithToast(actionTarget, 'source', 'Mermaid 源码');
       break;
-    case DESKTOP_CONTEXT_ACTIONS.ADD_SELECTION_CONTEXT:
+    case DESKTOP_CONTEXT_ACTIONS.ANNOTATE_SELECTION:
       if (!dispatchDesktopContextAction(action, actionTarget, {
         selectedText: rememberedText,
         selectionContext: rememberedSelectionContext,
+        rect: selectionPointerViewportRect(point),
       })) {
         toast({ kind: 'err', text: '操作不可用' });
       }
@@ -818,7 +824,7 @@ export function DesktopContextMenu() {
       selectedText,
       selectionContext,
       richComposerSelection,
-      { allowNativeActions },
+      { allowNativeActions, point: { clientX: menu.x, clientY: menu.y } },
     );
   };
 
@@ -899,7 +905,11 @@ export function DesktopContextMenu() {
           data-ace-native-overlay="overlap"
           style={{ left: menu.left, top: menu.top, width: menu.width }}
           role="menu"
-          onMouseDown={(event) => event.stopPropagation()}
+          onMouseDown={(event) => {
+            event.stopPropagation();
+            // 正在 Word 预览的段落里打字:焦点一走就算改完了,粘贴和剪切会落空。
+            if (document.activeElement?.closest('[data-desktop-context-menu-editable]')) event.preventDefault();
+          }}
           onClick={(event) => event.stopPropagation()}
         >
           {menu.items.map((action) => renderMenuItem(action))}

@@ -42,6 +42,7 @@
 #include "session/session_serializer.hpp"
 #include "session/session_markdown_export.hpp"
 #include "session/session_outputs_index.hpp"
+#include "session/session_turn_index.hpp"
 #include "session/session_storage.hpp"
 #include "session/sidebar_tree.hpp"
 #include "web/cwd_probe_cache.hpp"
@@ -581,15 +582,25 @@ struct WebServer::Impl {
     // SessionStorage::get_project_dir 的限时版。
     std::string cwd_storage_hash(const std::string& cwd) const;
     std::string project_dir_for_cwd(const std::string& cwd) const;
+    // 会话记录文件的路径;文件不在返回空。见过一次之后不再访问磁盘。
+    std::string existing_session_jsonl_path(const std::string& project_dir,
+                                            const std::string& session_id) const;
+    mutable std::mutex session_files_mu;
+    mutable std::unordered_set<std::string> known_session_files;
     // 一个已登记工作区的会话所在目录;目录不在时按登记的 hash 找。
     std::string workspace_project_dir(const acecode::desktop::WorkspaceMeta& ws) const;
-    // GET /api/sessions/:id/outputs 的增量扫描状态(自带锁)。
+    // 一个会话的记录文件;在内存里的直接取,否则按「工作区提示 → daemon 自己的目录 →
+    // 无工作区会话」找,找不到返回空。
+    std::string session_history_path(const std::string& id, const std::string& workspace_hint) const;
+    // GET /api/sessions/:id/outputs 与 /turns 的增量扫描状态(自带锁)。
     SessionOutputsIndex session_outputs_index;
+    SessionTurnIndex session_turn_index;
     nlohmann::json sidebar_session_page(const acecode::desktop::WorkspaceMeta& ws,
                                         bool no_workspace, int limit,
                                         std::set<std::string> expanded,
                                         const std::string& reveal,
-                                        const nlohmann::json& move = {}) const;
+                                        const nlohmann::json& move = {},
+                                        bool recent_first = false) const;
     crow::response handle_sidebar_sessions(const crow::request& req,
                                            const std::string& workspace_hash);
 
@@ -605,7 +616,23 @@ struct WebServer::Impl {
     std::optional<SessionMeta> find_session_meta_for_workspace(
         const acecode::desktop::WorkspaceMeta& ws,
         const std::string& id) const;
+    // 以下几个在 no_workspace_sessions.cpp,文件头说明了为什么要缓存。
     std::string no_workspace_cache_root() const;
+    // 无工作区会话工作目录的存储 hash;目录存在时记住,之后不再访问磁盘。
+    std::string no_workspace_storage_hash(const std::string& cwd) const;
+    // 全部无工作区会话的项目目录(每个会话一个)。
+    std::vector<std::string> no_workspace_project_dirs() const;
+    // 这些目录里的全部会话 meta,走缓存、每次只核对一部分目录;everything 为真时
+    // 全部核对。见 SidebarMetadataCache::read_scattered。
+    std::vector<SessionMeta> no_workspace_session_metas(bool everything = false) const;
+    // 在上面那份缓存里按 id 找一个无工作区会话,找到后重读它的 meta 文件。
+    std::optional<SessionMeta> cached_no_workspace_session_meta(const std::string& id,
+                                                                bool everything) const;
+    mutable std::mutex no_workspace_mu; // 保护下面四个
+    mutable std::string no_workspace_default_root;
+    mutable std::unordered_map<std::string, std::string> no_workspace_hashes;
+    mutable bool no_workspace_full_check_done = false;
+    mutable std::chrono::steady_clock::time_point no_workspace_full_check_at{};
     std::vector<SessionMeta> no_workspace_disk_sessions() const;
     // 无工作区的已归档会话,走归档索引而不是逐个目录整读。
     std::vector<SessionMeta> archived_no_workspace_disk_sessions() const;
@@ -751,6 +778,9 @@ struct WebServer::Impl {
     // -----------------------------------------------------------------
     void refresh_default_session_preferences_for_new_session();
     void refresh_default_session_preferences_for_new_session_locked();
+    // 新建会话前调用(取配置写锁):跟上 config.json 的默认模型 / 权限;请求没指定模型
+    // (Alt+N、托盘「新建会话」)而「新会话沿用上次选择的模型」开着时,填上次选的模型。
+    void prepare_new_session_options(SessionOptions& opts);
     // 内容有变时把 config.json 的模型配置读进内存(手改即时生效);调用方持写锁。
     void sync_model_config_from_disk_locked();
     std::optional<crow::response> parse_session_options(const crow::request& req,
@@ -787,6 +817,7 @@ struct WebServer::Impl {
     // serve_path:Crow 1.3.2 的 <path> 模板会破坏 bind,任意深度的路径只能从那里进来。
     void register_html_site();
     void register_slides();
+    void register_documents();
     crow::response serve_html_site(const crow::request& req);
     HtmlSiteRegistry html_sites;
     void register_speech_recognition();
@@ -812,6 +843,7 @@ struct WebServer::Impl {
     void register_sessions();
     void register_background_tasks();
     void register_session_outputs();
+    void register_session_turns();
     void register_message_edit();
     void register_desktop_office();
     void register_task_suggestions();

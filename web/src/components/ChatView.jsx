@@ -8,12 +8,15 @@
 // 没有 sessionId 时显示 Codex 风格新任务主页(首条消息提交时才创建 session)。
 
 import { previewFileLocatePlan } from '../lib/fileTreeLocate.js';
+import { navigateTranscriptFile } from '../lib/transcriptFileNavigation.js';
+import { openTargetInExplorer } from './openTargetInExplorer.js';
 import {
   Component,
   Fragment,
   Suspense,
   lazy,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -81,6 +84,7 @@ import CustomHomeIcon from './CustomHomeIcon.jsx';
 import { customHomeTitle } from '../lib/homeAppearance.js';
 import { MessageEditContext, MessageEditDialog } from './MessageEditor.jsx';
 import { SelectionActionPopover } from './SelectionActionPopover.jsx';
+import { DOCUMENT_SELECTION_EVENT } from '../lib/documents/documentContext.js';
 import { AnchoredMenu } from './AnchoredMenu.jsx';
 import { ExpertPickerDialog } from './ExpertCatalog.jsx';
 import { QueueCardList } from './QueueCardList.jsx';
@@ -112,6 +116,7 @@ import { SummaryPanel } from './SummaryPanel.jsx';
 import { mergeWithdrawnContexts, withdrawnSteerComposerState } from '../lib/steerWithdrawal.js';
 import { TranscriptItems } from './TranscriptItems.jsx';
 import { TranscriptHistoryBoundary } from './TranscriptHistoryBoundary.jsx';
+import { useConversationTurns } from '../lib/useConversationTurns.js';
 import { useTranscriptHistory } from '../lib/useTranscriptHistory.js';
 import { PreviewDetailsPanel, previewTabListMode } from './PreviewDetailsPanel.jsx';
 import { Modal } from './Modal.jsx';
@@ -266,6 +271,7 @@ import {
 } from '../lib/sessionModel.js';
 import { composerReasoningOptions, nextReasoningEffort } from '../lib/modelReasoning.js';
 import { useAppShortcuts } from '../lib/useAppShortcuts.js';
+import { DesktopAccountContext } from '../lib/useDesktopAccount.js';
 import { requestSavedModelReasoningSync } from '../lib/modelReasoningSync.js';
 import { normalizePermissionMode, permissionModeOption } from '../lib/permissionMode.js';
 import { VsIcon } from './Icon.jsx';
@@ -294,7 +300,7 @@ import {
 import {
   activeConversationTurnIndex as resolveActiveConversationTurnIndex,
   activatedConversationTurnIndex as resolveActivatedConversationTurnIndex,
-  buildConversationTurnPreviews,
+  conversationTurnRow,
   shouldShowConversationTurnScrubber,
 } from '../lib/conversationTurnScrubber.js';
 import {
@@ -593,6 +599,8 @@ function collectRowMetrics(container) {
     const rect = node.getBoundingClientRect();
     return {
       id: node.getAttribute('data-chat-item-id') || '',
+      position: node.getAttribute('data-chat-user-message') === 'true'
+        ? node.getAttribute('data-chat-message-position') || '' : '',
       top: rect.top - containerRect.top + container.scrollTop,
       bottom: rect.bottom - containerRect.top + container.scrollTop,
     };
@@ -717,6 +725,8 @@ function isRealWorkspaceHash(hash) {
 const EXPERT_SWITCH_CANONICAL_POLL_ATTEMPTS = 6;
 const EXPERT_SWITCH_CANONICAL_POLL_INTERVAL_MS = 160;
 const FORK_ACTION_KEY = 'fork-session';
+
+const NO_PINNED_SELECTIONS = Object.freeze([]);
 
 export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle = null, sessionRef, sessionId, homeLogoEffectEnabled = true, homeTitleNoWorkspace = '', homeTitleWorkspace = '', homeIconUrl = '', homeIconHidden = false, homeIconSize, homeIconShape, homeIntentSuggestions = [], onHomeIntentPrompt, homeComposerDrafts = {}, homeComposerAttentionRequest = 0, onHomeComposerDraftLoad, onHomeComposerDraftChange, onHomeComposerDraftAccepted, onHomeComposerDraftPatch, modelProfileRevision = 0, onSessionPromoted, onSessionExpertChanged, onHomeWorkspaceChange, onCommandWorkspaceChange, onConsoleCwdChange, onFindInConversation, onOpenModelSettings, health, autoFocusOnDesktopWindowFocus = false, onPermissionRequest, onQuestionRequest, permissionRequests = [], onPermissionDecision, questionRequest, onQuestionResolve, onPermissionModeChanged, onSubagentTasksChange, recentExpertIds = [], onRememberExpert, onInitialDraftConsumed, showSidePanel = false, responsiveSidebars = null, rightPanelPopupWidth, onRightPanelPopupResize, sidePanelWidth = 280, onSidePanelResize, previewPanelWidth = 640, previewPanelAutoFit = false, onPreviewPanelResize, onPreviewPanelVisibleChange, onPreviewListReservedChange, onRegisterPreviewLeaveGuard, onRegisterRightPanelOpener, onExpandRightPanel, sidePanelCollapsed = false, sidePanelListCollapsed = false, onToggleSidePanel, onRevealPreviewPanel, onToggleSidePanelList, onRevealSidePanelList, sidePanelMaximized = false, onToggleSidePanelMaximized, previewPresenting = false, onTogglePreviewPresentation, showAceCodeAvatar = false, showSessionTime = true, messageAutoCollapse = true, followUpPrompts = true, busySendMode = 'steer', confirmMessageEdit = true, nextStepBox = true, showThinking = false, onConfirmMessageEditChange, sideChatRetention = '30m', summaryPanelWidth, onSummaryPanelResize, onEditWorkspace, summaryPanelOpen = false, onToggleSummaryPanel, nativeSurfacesVisible = true, panelWindow = null }) {
   const ref = useMemo(() => normalizeSessionRef(sessionRef, sessionId), [sessionRef, sessionId]);
@@ -950,6 +960,8 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
   const projectAnchorRef = useRef(null);
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
   const [modelOptions, setModelOptions] = useState([]);
+  const desktopAccount = useContext(DesktopAccountContext);
+  const modelReadRevision = useRef(0);
   const [advisorSid, setAdvisorSid] = useState('');
   useEffect(() => { setAdvisorSid((target) => target === sid ? target : ''); }, [sid]);
   const [modelListLoaded, setModelListLoaded] = useState(false);
@@ -1145,8 +1157,6 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
     (message) => api.sendSideChatToMain(sid, message),
     (file) => uploadComposerAttachment(api, sid, file),
   ), [api, sid, sideChatKey]);
-  // 递增即让侧边输入框重新获得焦点(主会话「发到侧边对话」之后)。
-  const [sideChatFocusRequest, setSideChatFocusRequest] = useState(0);
   const sideChatState = useSyncExternalStore(
     sideChat.subscribe, sideChat.getSnapshot, sideChat.getSnapshot,
   );
@@ -1339,19 +1349,16 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
   const conversationTurnActivationRef = useRef(null);
   const searchJumpRetryRef = useRef({ frame: 0, timer: 0 });
   const [stickyUserContext, setStickyUserContext] = useState(null);
-  const [conversationTurnState, setConversationTurnState] = useState({
-    sid: '',
-    turns: [],
-  });
   const [activeConversationTurn, setActiveConversationTurn] = useState(-1);
-  const preparedConversationTurns = useMemo(
-    () => (
-      conversationTurnState.sid === sid
-        ? conversationTurnState.turns
-        : []
-    ),
-    [conversationTurnState, sid],
-  );
+  const {
+    turns: preparedConversationTurns,
+    loadTurn: loadConversationTurn,
+    cancelTurnLoad: cancelConversationTurnLoad,
+  } = useConversationTurns({
+    sid, api, items: rawItems, itemsRef, busy, loadEarlier,
+    loaded: transcriptLoadState === 'loaded',
+    historyHasMore: transcript.historyHasMore === true,
+  });
   const showConversationTurnScrubber = shouldShowConversationTurnScrubber(
     preparedConversationTurns,
   );
@@ -1371,40 +1378,6 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
       });
     return () => { cancelled = true; };
   }, [transcriptLoadState, searchTargetKey, requestedSearchPosition, searchJumpOrdinal, loadEarlier]);
-
-  useEffect(() => {
-    if (!sid || transcriptLoadState !== 'loaded') return undefined;
-
-    let cancelled = false;
-    let frame = 0;
-    let idle = 0;
-    let timer = 0;
-    const prepare = () => {
-      if (cancelled) return;
-      const nextTurns = buildConversationTurnPreviews(itemsRef.current, { busy });
-      if (cancelled) return;
-      setConversationTurnState({ sid, turns: nextTurns });
-    };
-
-    frame = window.requestAnimationFrame(() => {
-      frame = 0;
-      if (cancelled) return;
-      if (typeof window.requestIdleCallback === 'function') {
-        idle = window.requestIdleCallback(prepare, { timeout: 450 });
-        return;
-      }
-      timer = window.setTimeout(prepare, 0);
-    });
-
-    return () => {
-      cancelled = true;
-      if (frame) window.cancelAnimationFrame(frame);
-      if (idle && typeof window.cancelIdleCallback === 'function') {
-        window.cancelIdleCallback(idle);
-      }
-      if (timer) window.clearTimeout(timer);
-    };
-  }, [busy, lastUserTurnKey, sid, transcriptLoadState]);
 
   const homeWorkspacePreferenceHash = homeWorkspaceSelection?.workspaceHash || '';
   const persistHomeWorkspaceHash = useCallback((hash = '') => {
@@ -2247,12 +2220,9 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
   }, []);
 
   const pinSelectionAnnotation = useCallback((context, text) => {
-    const annotation = createSelectionAnnotation({ text });
-    if (!annotation) return false;
-    return pinSelectionContext({
-      ...context,
-      annotations: mergeSelectionAnnotations(context?.annotations, annotation),
-    });
+    const annotation = createSelectionAnnotation({ text }); // 没写文字就是单纯引用
+    return pinSelectionContext(annotation
+      ? { ...context, annotations: mergeSelectionAnnotations(context?.annotations, annotation) } : context);
   }, [pinSelectionContext]);
 
   const dismissSelectionAction = useCallback(({ preserveSelection = false } = {}) => {
@@ -2282,7 +2252,8 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
         : null;
       const actionRect = actionTrigger?.rect || rangeRect;
       if (!next || !rangeRect) {
-        setSelectionAction((prev) => (prev?.mode === 'annotation' ? prev : null));
+        // 表格里选的是单元格,浏览器自己没有选区。
+        setSelectionAction((prev) => (prev?.mode === 'annotation' || prev?.cells ? prev : null));
         return;
       }
       const fingerprint = selectionContextFingerprint(next);
@@ -2313,7 +2284,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
       const target = event.target?.nodeType === Node.ELEMENT_NODE
         ? event.target
         : event.target?.parentElement;
-      if (!target?.closest?.(SELECTION_PREVIEW_SELECTOR)) return;
+      if (!target?.closest?.(SELECTION_PREVIEW_SELECTOR) || target.closest('[data-ace-own-selection]')) return;
       scheduleActionUpdate({
         anchor: 'pointer',
         rect: selectionPointerViewportRect(event),
@@ -2323,7 +2294,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
       const target = event.target?.nodeType === Node.ELEMENT_NODE
         ? event.target
         : event.target?.parentElement;
-      if (!event.shiftKey || !target?.closest?.(SELECTION_PREVIEW_SELECTOR)) return;
+      if (!event.shiftKey || !target?.closest?.(SELECTION_PREVIEW_SELECTOR) || target.closest('[data-ace-own-selection]')) return;
       scheduleActionUpdate({
         anchor: 'selection',
         rect: null,
@@ -2351,9 +2322,18 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
     [rawItems],
   );
 
+  // 输入框在主窗口里。面板拉出去后,由主窗口把还没发出的引用交给面板窗口画编号,原文只用来归组,不带整段引用。
+  const [pinnedSelections, setPinnedSelections] = useWorkbenchState(workbenchOwner, 'pinnedSelections', NO_PINNED_SELECTIONS);
+  useEffect(() => {
+    if (panelWindowRole === 'panel') return;
+    const pinned = panelWindowRole === 'host' ? composerContexts.filter((context) => context.type === 'selection') : [];
+    setPinnedSelections((current) => (pinned.length || current.length
+      ? pinned.map(({ type, id, selected_text: text, source, annotations }) => ({ type, id, selected_text: text, source, annotations })) : current));
+  }, [composerContexts, panelWindowRole, setPinnedSelections]);
+
   const previewSelectionContexts = useMemo(
-    () => [...sentSelectionContexts, ...composerContexts],
-    [composerContexts, sentSelectionContexts],
+    () => [...sentSelectionContexts, ...(panelWindowRole === 'panel' ? pinnedSelections : composerContexts)],
+    [composerContexts, panelWindowRole, pinnedSelections, sentSelectionContexts],
   );
 
   const selectionAnnotationPresentations = useMemo(
@@ -2573,6 +2553,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
 
   useEffect(() => {
     let cancelled = false;
+    modelReadRevision.current += 1;
     setPendingModelName('');
     setModelSwitching(false);
     setReasoningSwitching(false);
@@ -2580,55 +2561,49 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
     setModelRefreshing(false);
     setModelListLoaded(false);
 
-    if (!sid) {
-      setModelState(null);
-      Promise.allSettled([
-        api.listModels(true),
-        api.getDefaultModel(),
-      ]).then(([modelsResult, defaultResult]) => {
+    // Account changes advance modelProfileRevision. Capture that login's
+    // completion callback, without re-fetching on every status/balance poll.
+    const modelsLoaded = desktopAccount?.modelsLoaded;
+    const list = api.listModels(true)
+      .then(raw => Array.isArray(raw) ? normalizeModelOptions(raw) : null)
+      .catch(() => null);
+    const fallback = sid ? {
+      name: ref?.model_name || ref?.model_preset || '',
+      provider: ref?.provider || '',
+      model: ref?.model || '',
+      context_window: ref?.context_window || 0,
+      deleted: ref?.deleted || ref?.model_deleted || ref?.modelDeleted || false,
+    } : null;
+    // A read-only or removed session may only have its saved model metadata.
+    // Its 404 must not lock the whole desktop out of a valid account.
+    const selection = (sid ? api.getSessionModel(sid, ref?.workspaceHash || '') : api.getDefaultModel())
+      .catch(error => error?.status === 404 ? fallback : null);
+    const applyOptions = options => {
+      if (cancelled) return;
+      setModelOptions(options || []);
+      setModelListLoaded(true);
+    };
+    if (sid) {
+      // An existing conversation can display its model independently of the list.
+      list.then(applyOptions);
+      selection.then(selected => {
         if (cancelled) return;
-        const options = modelsResult.status === 'fulfilled'
-          ? normalizeModelOptions(modelsResult.value)
-          : [];
-        setModelOptions(options);
-        setModelListLoaded(true);
-        const defaultName = defaultResult.status === 'fulfilled'
-          ? (defaultResult.value?.name || defaultResult.value?.default_model_name || '')
-          : '';
-        setHomeModelName(previous => resolveHomeModelName(options, defaultName, previous));
+        setModelState(normalizeModelState(selected || fallback));
       });
-      return () => { cancelled = true; };
+    } else {
+      setModelState(null);
     }
 
-    api.listModels(true)
-      .then((list) => {
-        if (!cancelled) {
-          setModelOptions(normalizeModelOptions(list));
-          setModelListLoaded(true);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setModelOptions([]);
-          setModelListLoaded(true);
-        }
-      });
-
-    api.getSessionModel(sid, ref?.workspaceHash || '')
-      .then((state) => {
-        if (!cancelled) setModelState(normalizeModelState(state));
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setModelState(normalizeModelState({
-            name: ref?.model_name || ref?.model_preset || '',
-            provider: ref?.provider || '',
-            model: ref?.model || '',
-            context_window: ref?.context_window || 0,
-            deleted: ref?.deleted || ref?.model_deleted || ref?.modelDeleted || false,
-          }));
-        }
-      });
+    Promise.all([list, selection]).then(([options, selected]) => {
+      if (cancelled) return;
+      if (!sid) {
+        applyOptions(options);
+        const defaultName = selected?.name || selected?.default_model_name || '';
+        const rememberedName = selected?.last_selected_model || '';
+        setHomeModelName(previous => resolveHomeModelName(options || [], defaultName, previous, rememberedName));
+      }
+      modelsLoaded?.(selected && typeof selected === 'object' && !Array.isArray(selected) ? options : null);
+    });
 
     return () => { cancelled = true; };
   }, [api, modelProfileRevision, ref?.context_window, ref?.deleted, ref?.model, ref?.modelDeleted, ref?.model_deleted, ref?.model_name, ref?.model_preset, ref?.provider, ref?.workspaceHash, sid]);
@@ -2636,6 +2611,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
   const refreshSessionModels = useStableCallback(async () => {
     if (modelRefreshing || reasoningSwitching) return;
     const targetSid = sid;
+    const revision = modelReadRevision.current;
     setModelRefreshing(true);
     void requestSavedModelReasoningSync(api);
     try {
@@ -2643,6 +2619,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
         ? [api.listModels(true), api.reloadSessionModel(targetSid)]
         : [api.listModels(true), api.getDefaultModel(), api.getDefaultPermissionMode()];
       const [modelsResult, stateResult, permissionResult] = await Promise.allSettled(requests);
+      if (revision !== modelReadRevision.current) return;
       if (targetSid && sidRef.current !== targetSid) return;
       const nextOptions = modelsResult.status === 'fulfilled'
         ? normalizeModelOptions(modelsResult.value)
@@ -2657,7 +2634,10 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
         const defaultName = stateResult.status === 'fulfilled'
           ? (stateResult.value?.name || stateResult.value?.default_model_name || '')
           : '';
-        setHomeModelName(previous => resolveHomeModelName(nextOptions, defaultName, previous));
+        const rememberedName = stateResult.status === 'fulfilled'
+          ? (stateResult.value?.last_selected_model || '')
+          : '';
+        setHomeModelName(previous => resolveHomeModelName(nextOptions, defaultName, previous, rememberedName));
         if (permissionResult?.status === 'fulfilled') {
           setPermissionMode(normalizePermissionMode(permissionResult.value?.mode));
         }
@@ -2675,7 +2655,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
         toast({ kind: 'err', text: '模型列表刷新失败:' + (modelsResult.reason?.message || '') });
       }
     } finally {
-      setModelRefreshing(false);
+      if (revision === modelReadRevision.current) setModelRefreshing(false);
     }
   });
 
@@ -3032,14 +3012,44 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
     window.setTimeout(scheduleStickyMeasure, 220);
   });
 
+  // 圆点指向还没加载的轮次:取回那一段记录并展开,行画出来之后再跳。
+  const loadAndJumpToConversationTurn = useStableCallback(async (turn, index) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    // 点中的圆点当场放大,不等记录取回来;补记录时滚动位置会动,跳过去之前一直亮着。
+    const activation = {
+      sid, itemId: String(turn.itemId), position: turn.position, scrollTop: el.scrollTop, pending: true,
+    };
+    conversationTurnActivationRef.current = activation;
+    setActiveConversationTurn(index);
+    const load = await loadConversationTurn(turn);
+    if (load) await expandTranscriptWindow();
+    for (let attempt = 0; load?.current() && attempt < 30; attempt += 1) {
+      await new Promise((resolve) => { window.requestAnimationFrame(resolve); });
+      if (load.current() && conversationTurnRow(scrollRef.current?.querySelectorAll('[data-chat-row="true"]'), turn)) {
+        jumpToConversationTurn(turn, index);
+        return;
+      }
+    }
+    // 没跳成(没取到,或又点了别的圆点):这个圆点还亮着的话,交还给滚动位置判断。
+    if (conversationTurnActivationRef.current === activation) {
+      conversationTurnActivationRef.current = null;
+      scheduleTranscriptMeasures();
+    }
+  });
+
   const jumpToConversationTurn = useStableCallback((turn, index, retried = false) => {
+    cancelConversationTurnLoad();
     historyController.cancelAnchor();
     const el = scrollRef.current;
     const targetId = String(turn?.itemId || '');
     if (!el || !targetId) return;
 
-    const targetRow = Array.from(el.querySelectorAll('[data-chat-row="true"]'))
-      .find((row) => row.getAttribute('data-chat-item-id') === targetId);
+    const targetRow = conversationTurnRow(el.querySelectorAll('[data-chat-row="true"]'), turn);
+    if (!targetRow && turn.unloaded) {
+      void loadAndJumpToConversationTurn(turn, index);
+      return;
+    }
     if (!targetRow) {
       // scrubber 的回合列表来自全量 itemsRef,目标可能在尾部窗口之外:
       // 全量展开后下一帧重试一次(只重试一次,防坏 id 死循环)。
@@ -3059,10 +3069,13 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
       topInset: 20,
     });
 
-    pauseTailFollowForReview();
+    // 会话空闲时也要停止跟随:刚补进来的记录还在撑高内容,否则下一帧又被拉回末尾。
+    cancelTailFollowScroll();
+    setTailFollowFromAction({ type: 'review_pause' });
     conversationTurnActivationRef.current = {
       sid,
       itemId: targetId,
+      position: turn.position,
       scrollTop: el.scrollTop,
     };
     flushSync(() => {
@@ -3072,6 +3085,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
     conversationTurnActivationRef.current = {
       sid,
       itemId: targetId,
+      position: turn.position,
       scrollTop: el.scrollTop,
     };
     window.requestAnimationFrame(scheduleTranscriptMeasures);
@@ -3685,31 +3699,27 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
     setSideChatAnchor(anchor);
   });
 
-  // 选中主会话里的文字 →「发到侧边对话」:以引用块放进侧边输入框,接着写问题
-  // (对齐 Claude 的 Send to side chat)。
-  const quoteIntoSideChat = useStableCallback((text) => {
-    showSideChat();
-    sideChat.insertQuote(text);
-    setSideChatFocusRequest((value) => value + 1);
+  // Word / Excel 预览里选中内容后的操作(lib/documents/documentContext.js)。
+  const handleDocumentSelection = useStableCallback(({ action, context, rect }) => {
+    setSelectionAction({
+      key: selectionContextFingerprint(context),
+      context,
+      rect,
+      anchor: action === 'actions' ? 'pointer' : 'selection',
+      mode: action,
+      cells: context.source.kind === 'spreadsheet',
+    });
   });
-  const sendSelectionToSideChat = useStableCallback(() => {
-    const context = selectionAction?.context;
-    const text = String(context?.text || context?.selected_text || '').trim();
-    if (!sidRef.current || !text) {
-      toast({ kind: 'err', text: '没有可发送的选中文本' });
-      return;
-    }
-    // 侧边聊天在主窗口里:面板窗口把选中的文字交过去。
-    if (panelWindowRole === 'panel') panelWindow.sendIntent('quoteIntoSideChat', [text]);
-    else quoteIntoSideChat(text);
-    dismissSelectionAction();
-  });
-  // 面板窗口里做的、要落到主窗口输入框 / 侧边聊天上的动作。
+  useEffect(() => {
+    const handler = (event) => handleDocumentSelection(event.detail);
+    window.addEventListener(DOCUMENT_SELECTION_EVENT, handler);
+    return () => window.removeEventListener(DOCUMENT_SELECTION_EVENT, handler);
+  }, [handleDocumentSelection]);
+  // 面板窗口里做的、要落到主窗口输入框上的动作。
   // 浏览器页签在面板窗口里时,批注的上报与发送也从那边过来(待发卡片和发送都在主窗口)。
   const handlePanelWindowIntent = useStableCallback((name, args = []) => {
     if (name === 'pinSelectionContext') pinSelectionContext(args[0]);
     else if (name === 'addBrowserContext') addBrowserContext(args[0]);
-    else if (name === 'quoteIntoSideChat' && sidRef.current && typeof args[0] === 'string') quoteIntoSideChat(args[0]);
     else if (name === 'annotationObserve' && typeof args[0] === 'string') annotationOutboxFor(args[0], api)?.observe(args[1] || {});
     else if (name === 'submitAnnotations' && typeof args[0] === 'string') return requestAnnotationSubmit(args[0]);
     else if (name === 'editAnnotation') return editAnnotationHere(args[0]);
@@ -3871,6 +3881,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
       settleAnnotations('failed');
       return { ok: false, error };
     };
+    if (desktopAccount?.phase) return fail();
     if (sessionRuntimeUnavailable) return fail();
     // 这个会话还在创建 / 建 worktree:遮罩出现之前也不接受第二次发送。
     if (sessionStartMask.isBlocking()) return fail();
@@ -4720,8 +4731,12 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
     if (!nextName || nextName === previousName || modelRefreshing || modelSwitching || reasoningSwitching) return;
     setHomeModelName(nextName);
     // Managed profiles exist only for this account. New session creation already
-    // sends the selected name. Keep the user's persisted local default intact.
-    if (modelOptions.some(option => option.managed && option.name === nextName)) return;
+    // sends the selected name. Keep the user's persisted local default intact;
+    // only remember the choice for「新会话沿用上次选择的模型」(fails quietly).
+    if (modelOptions.some(option => option.managed && option.name === nextName)) {
+      void api.rememberSelectedModel?.(nextName)?.catch?.(() => {});
+      return;
+    }
     setModelSwitching(true);
     try {
       const state = await api.setDefaultModel(nextName);
@@ -5092,18 +5107,23 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
     const handler = (event) => {
       const detail = event.detail || {};
       const { action, target } = detail;
-      if (action !== DESKTOP_CONTEXT_ACTIONS.ADD_SELECTION_CONTEXT) return;
+      if (action !== DESKTOP_CONTEXT_ACTIONS.ADD_SELECTION_CONTEXT && action !== DESKTOP_CONTEXT_ACTIONS.ANNOTATE_SELECTION) return;
       const context = detail.selectionContext
         || selectionContextFromWindowSelection({
           target,
           selectedText: detail.selectedText || '',
         });
       detail.handled = true;
+      if (action === DESKTOP_CONTEXT_ACTIONS.ANNOTATE_SELECTION && context) {
+        const rect = detail.rect || selectionRangeViewportRect() || selectionTargetViewportRect(document.activeElement);
+        setSelectionAction({ key: selectionContextFingerprint(context) || context.id, context, rect, anchor: detail.anchor || 'pointer', mode: 'annotation' });
+        return;
+      }
       if (!pinSelectionContext(context)) {
         toast({ kind: 'err', text: '没有可引用的选中文本' });
         return;
       }
-      toast({ kind: 'ok', text: '已引用到聊天' });
+      toast({ kind: 'ok', text: '已引用' });
     };
     window.addEventListener(DESKTOP_CONTEXT_ACTION_EVENT, handler);
     return () => window.removeEventListener(DESKTOP_CONTEXT_ACTION_EVENT, handler);
@@ -5129,7 +5149,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
         toast({ kind: 'err', text: '输入框当前不可用' });
         return;
       }
-      toast({ kind: 'ok', text: '已添加到会话' });
+      toast({ kind: 'ok', text: '已引用' });
     };
     window.addEventListener(DESKTOP_CONTEXT_ACTION_EVENT, handler);
     return () => window.removeEventListener(DESKTOP_CONTEXT_ACTION_EVENT, handler);
@@ -5155,7 +5175,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
         toast({ kind: 'err', text: '输入框当前不可用' });
         return;
       }
-      toast({ kind: 'ok', text: '已添加到会话' });
+      toast({ kind: 'ok', text: '已引用' });
     };
     window.addEventListener(DESKTOP_CONTEXT_ACTION_EVENT, handler);
     return () => window.removeEventListener(DESKTOP_CONTEXT_ACTION_EVENT, handler);
@@ -5280,7 +5300,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
     return () => window.removeEventListener(CONTEXT_MENU_DELEGATE_EVENT, handler);
   }, [openSessionMenu, sid]);
 
-  const modelListEmptyLoaded = modelListLoaded && modelOptions.length === 0;
+  const modelListEmptyLoaded = !desktopAccount?.phase && modelListLoaded && modelOptions.length === 0;
   const noModelLabel = '未配置模型';
   const currentModelFallback = isEmptyModelState(modelState)
     ? noModelLabel
@@ -6196,7 +6216,15 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
     return requestPreviewApproval(() => visiblePreviewTabs(getPreviewTabState(), previewContext)
       .filter((tab) => tab.key === key));
   });
+  const transcriptFileRequestRef = useRef(null);
+  const cancelTranscriptFileRequest = useStableCallback(() => {
+    transcriptFileRequestRef.current?.abort();
+    transcriptFileRequestRef.current = null;
+  });
+  useLayoutEffect(() => cancelTranscriptFileRequest, [api, previewContext, sidePanelCwd, cancelTranscriptFileRequest]);
+
   const selectPreview = useStableCallback((producer, afterSelect) => {
+    cancelTranscriptFileRequest();
     if (previewFileGuardRef.current.isPending()) return false;
     const state = getPreviewTabState();
     // 页签之间切换保留草稿。在同一位置换文件会移除旧键,需要先确认旧草稿。
@@ -6370,6 +6398,17 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
     });
   }, [previewContext, previewScope, selectPreview, sidePanelCwd, sidePanelCollapsed, onToggleSidePanel, responsiveSidebars?.requestRightPopup]);
 
+  // 只在对话点击时分流，文件树和显式的预览动作仍直接走 openFilePreview。
+  const openTranscriptFile = useStableCallback((path, line = null) => {
+    cancelTranscriptFileRequest();
+    const controller = new AbortController();
+    transcriptFileRequestRef.current = controller;
+    return navigateTranscriptFile({
+      api, cwd: sidePanelCwd, path, line, tabs: allPreviewTabs, signal: controller.signal,
+      openPreview: openFilePreview, reveal: target => openTargetInExplorer(target, api),
+    });
+  });
+
   // 变更行 / 文件行的右键动作:预览文件、在文件树中定位。文件树自己处理过的(行上的预览、
   // 刷新)不重复处理。
   useEffect(() => {
@@ -6405,7 +6444,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
           data-chat-row="true"
           data-chat-kind="turn_outputs"
         >
-          <TurnOutputCards files={set.outputs.files} onOpenFile={openFilePreview} />
+          <TurnOutputCards files={set.outputs.files} onOpenFile={openTranscriptFile} />
         </div>
       )}
       {set.changes && (
@@ -6420,7 +6459,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
             cwd={sidePanelCwd}
             turnUserMessageId={set.userMessageId}
             onOpenChanges={openSessionChangePreview}
-            onOpenFile={openFilePreview}
+            onOpenFile={openTranscriptFile}
           />
         </div>
       )}
@@ -6431,7 +6470,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
   // 拦截,但同一片区域还有别的 markdown 渲染位置没有各自的拦截器
   // (ToolBlock 的 task_complete 完成总结、会话摘要),那里的文件链接以前点了
   // 没有任何反应。链接本身已经没有 href(markdown.js 里删掉了),不会跳走,
-  // 这里只负责把它们接回预览/文件树。
+  // 这里只负责把它们接回与气泡相同的文件/目录动作。
   const handleTranscriptFileLink = useStableCallback((event) => {
     if (event.type === 'keydown' && event.key !== 'Enter' && event.key !== ' ') return;
     const anchor = event.target?.closest?.('a[data-file-path]');
@@ -6442,10 +6481,10 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
     const kind = anchor.getAttribute('data-file-kind') || 'file';
     const lineAttr = anchor.getAttribute('data-file-line');
     if (kind === 'directory') locateInFileTree(path);
-    else openFilePreview(path, lineAttr ? Number(lineAttr) : null);
+    else openTranscriptFile(path, lineAttr ? Number(lineAttr) : null);
   });
 
-  // 文件树头部的「打开文件」:调出文件选择器(工作区以外的文件也能开),选中的文件在
+  // 加号右边箭头菜单里的「打开外部文件」:调出文件选择器(工作区以外的文件也能开),选中的文件在
   // 「文件」页签里打开。有专用原生文件选择器(Desktop 壳)走原生,否则走 web 路径选择器
   // (add-web-path-picker)。
   const openPreviewFilePicker = useStableCallback(async () => {
@@ -7549,7 +7588,6 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
     onSendConfirm: sideChat.confirmSend,
     onSendCancel: sideChat.cancelSend,
     onStartSend: sideChat.startSendToMain,
-    focusRequest: sideChatFocusRequest,
   };
   // 面板窗口自己画标题条时(没有系统标题栏),页签栏兼作标题条;「放回主窗口」由窗口外壳画。
   const panelWindowChrome = panelWindowRole === 'panel' ? (panelWindow?.chrome || null) : null;
@@ -7576,7 +7614,6 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
       filesEnabled={sidePanelFilesEnabled}
       collapsed={!previewListVisible}
       busy={busy}
-      onOpenFilePicker={sidePanelCwd ? openPreviewFilePicker : null}
       activeFilePath={activeFilePath}
       onOpenFilePreview={openFilePreview}
       onOpenSessionChangePreview={openListSessionChange}
@@ -7741,7 +7778,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
             onReviewToggle={pauseTailFollowForReview}
             onFork={forkAndSwitch}
             forkingMessageId={forkingMessageId}
-            onOpenFilePreview={openFilePreview}
+            onOpenFilePreview={openTranscriptFile}
             onLocateInFileTree={locateInFileTree}
             showAceCodeAvatar={showAceCodeAvatar}
             annotationPresentations={selectionAnnotationPresentations}
@@ -8105,6 +8142,7 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
             onRetargetSimulatorTab={retargetSimulatorPreview}
             onHide={panelWindowOnly ? null : hidePreviewPanel}
             onOpenNewTab={openNewPreviewTab}
+            onOpenExternalFile={sidePanelFilesEnabled ? openPreviewFilePicker : null}
             onNewTabFile={sidePanelFilesEnabled ? openNewTabFiles : null}
             onNewTabSlides={sidePanelFilesEnabled ? openNewTabSlides : null}
             onNewTabTerminal={health?.console?.available ? openNewTabTerminal : null}
@@ -8187,12 +8225,6 @@ export function ChatView({ titleTarget, actionsTarget, children, auxiliaryTitle 
       <SelectionActionPopover
         snapshot={selectionAction}
         mode={selectionAction?.mode || 'actions'}
-        onQuote={() => {
-          if (!pinSelectionContext(selectionAction?.context)) {
-            toast({ kind: 'err', text: '没有可引用的选中文本' });
-          }
-        }}
-        onSendToSideChat={sid ? sendSelectionToSideChat : undefined}
         onStartAnnotation={() => {
           setSelectionAction((prev) => (prev ? { ...prev, mode: 'annotation' } : prev));
         }}

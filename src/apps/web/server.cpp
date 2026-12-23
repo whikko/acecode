@@ -149,6 +149,7 @@ void WebServer::Impl::register_routes() {
     register_sessions();
     register_background_tasks();
     register_session_outputs();
+    register_session_turns();
     register_message_edit();
     register_desktop_office();
     register_task_suggestions();
@@ -161,6 +162,7 @@ void WebServer::Impl::register_routes() {
     register_inline_visuals();
     register_html_site();
     register_slides();
+    register_documents();
     register_speech_recognition();
     register_computer_use();
     register_ios_simulator();

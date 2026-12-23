@@ -183,6 +183,7 @@ import {
 import { createLastSessionRecorder, restoreLastSession } from './lib/lastSessionMemory.js';
 import { threadSessionTargetFromClickEvent } from './lib/fileLink.js';
 import { DesktopAccountContext, useDesktopAccount } from './lib/useDesktopAccount.js';
+import { DesktopLoginDialog } from './components/DesktopLoginDialog.jsx';
 import { desktopUiMode } from './lib/desktopShellMode.js';
 import {
   initialDesktopStartupProgress,
@@ -293,6 +294,8 @@ export function App() {
   const [authState, setAuthState] = useState('checking'); // 'checking' | 'ok' | 'need-token'
   // 设置 > 常规 > 输入框「生成首页任务建议」:关掉时不请求、不调模型,首页只显示固定卡片。
   const [homeIntentPrompts, setHomeIntentPrompts] = useState(initialAppearance.homeIntentPrompts);
+  // 同组「新会话沿用上次选择的模型」:首页与 Alt+N 用哪个模型由 daemon 按它决定,这里只管设置页开关。
+  const [newSessionLastModel, setNewSessionLastModel] = useState(initialAppearance.newSessionLastModel);
   const computerUseScope = apiConnectionScope(api);
   useEffect(() => {
     if (authState !== 'ok') return undefined;
@@ -504,6 +507,7 @@ export function App() {
     setHomeIconShape(next.homeIconShape);
     setFollowUpPrompts(next.followUpPrompts);
     setHomeIntentPrompts(next.homeIntentPrompts);
+    setNewSessionLastModel(next.newSessionLastModel);
     setBusySendMode(next.busySendMode);
     setConfirmMessageEdit(next.confirmMessageEdit);
     setNextStepBox(next.nextStepBox);
@@ -532,6 +536,7 @@ export function App() {
         subagentAvatarStyle,
         followUpPrompts,
         homeIntentPrompts,
+        newSessionLastModel,
         busySendMode,
         confirmMessageEdit,
         nextStepBox,
@@ -637,6 +642,7 @@ export function App() {
   const desktopModeRef = useRef(desktopUiMode());
   const desktopAccount = useDesktopAccount(authState === 'ok' && desktopModeRef.current !== 'browser',
     setModelProfileRevision);
+  const loginBlocking = !!desktopAccount?.phase;
   // 登录账号时首页建议固定用账号里的 luna,所以等第一次账号同步有了结果再请求。
   const homeIntentState = useHomeIntentPrompts(api, authState === 'ok' && homeIntentPrompts
     && (!desktopAccount || desktopAccount.available !== undefined));
@@ -692,6 +698,7 @@ export function App() {
     authState === 'ok' && !configRecoveryNoticeChecked
   ) || recoveryNoticeBlocksStartup(configRecoveryNotice, configRecoveryDialogOpen);
   const guidedTourBlocked = showSettings || showFeedback || searchOpen || updateDialogOpen
+    || loginBlocking
     || desktopCloseDialogOpen
     || configRecoveryBlocking
     || questionReqs.length > 0;
@@ -2006,6 +2013,7 @@ export function App() {
   }, [abortGuidedTour, guidedTourHasActiveSession, guidedTourPreparing, guidedTourRun]);
 
   const createDesktopTraySession = useStableCallback(async () => {
+    if (loginBlocking) return;
     if (!await requestPreviewLeave()) return;
     cancelLastSessionRestore();
     try {
@@ -2086,7 +2094,7 @@ export function App() {
   }, [createDesktopTraySession]);
 
   const shortcutNewSessionPending = useRef(false);
-  useAppShortcuts(authState === 'ok' && !configRecoveryBlocking ? {
+  useAppShortcuts(authState === 'ok' && !configRecoveryBlocking && !loginBlocking ? {
     search: () => setSearchOpen((open) => !open),
     console: () => { if (!consoleAvailable) return false; toggleConsoleDock(); },
     settings: () => { if (!showSettings) openSettingsSection('general'); },
@@ -2329,6 +2337,7 @@ export function App() {
     : singleLayout.sidebar;
 
   const nativeSurfacesVisible = !showSettings
+    && !loginBlocking
     && !showFeedback
     && !searchOpen
     && !updateDialogOpen
@@ -2347,6 +2356,7 @@ export function App() {
     desktopMode: desktopModeRef.current,
     chatVisible: view === 'single' && !activeRef?.loop && !activeRef?.expertComponents && !activeRef?.plugins && !activeRef?.peer,
     blockingSurfaceOpen: showSettings || showFeedback || searchOpen || updateDialogOpen
+      || loginBlocking
       || desktopCloseDialogOpen || configRecoveryBlocking
       || !!visibleQuestionReq || guidedTourPreparing || guidedTourRun,
   });
@@ -2356,7 +2366,7 @@ export function App() {
     loop: !!activeRef?.loop,
     showSettings: showSettings || showFeedback,
     searchOpen,
-    updateDialogOpen: updateDialogOpen || desktopCloseDialogOpen || configRecoveryBlocking,
+    updateDialogOpen: updateDialogOpen || desktopCloseDialogOpen || configRecoveryBlocking || loginBlocking,
     permissionOpen: false,
     questionOpen: !!visibleQuestionReq,
     guidedTourPreparing,
@@ -2648,6 +2658,8 @@ export function App() {
             onFollowUpPromptsChange={(next) => changeAppearance({ followUpPrompts: next })}
             homeIntentPrompts={homeIntentPrompts}
             onHomeIntentPromptsChange={(next) => changeAppearance({ homeIntentPrompts: next })}
+            newSessionLastModel={newSessionLastModel}
+            onNewSessionLastModelChange={(next) => changeAppearance({ newSessionLastModel: next })}
             busySendMode={busySendMode}
             onBusySendModeChange={(next) => changeAppearance({ busySendMode: next })}
             nextStepBox={nextStepBox}
@@ -2746,6 +2758,9 @@ export function App() {
         onCancel={cancelSessionNavigation}
       />
       <PluginEffectsLayer />
+      {loginBlocking && (
+        <DesktopLoginDialog account={desktopAccount} onConfigureModels={() => openSettingsSection('models')} />
+      )}
       <Toaster />
     </div>
     </WeatherPlacementProvider>

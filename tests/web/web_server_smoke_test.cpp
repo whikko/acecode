@@ -5556,6 +5556,46 @@ TEST(WebServerHttp, FilePreviewEndpointsAllowExternalFilesButNotDirectoryListing
     EXPECT_EQ(json::parse(listing.text)["error"], "unknown workspace");
 }
 
+TEST(WebServerHttp, FilePreviewChecksReuseEachReadersLimitsWithoutSendingBytes) {
+    WebServerFixture fx(WebServerFixture::DesktopManagedTag{});
+    const auto check = [&fx](const std::string& route, const std::string& path) {
+        return cpr::Get(cpr::Url{fx.url(route)},
+            cpr::Parameters{{"cwd", fx.cwd}, {"path", path}, {"check_only", "1"}});
+    };
+    write_text(fx.cwd_dir / "README", "text without an extension");
+    write_text(fx.cwd_dir / "data.unknown", std::string("abc\0xyz", 7));
+    write_text(fx.cwd_dir / "wide.txt", std::string("\xff\xfe" "a\0b\0", 6));
+    write_text(fx.cwd_dir / "report.pdf", "%PDF-1.7");
+    write_text(fx.cwd_dir / "report.docx", "skip parsing");
+    write_text(fx.cwd_dir / "deck.pptx", "skip parsing");
+    const auto expect_pass = [&check](const std::string& route, const std::string& path) {
+        auto result = check(route, path);
+        EXPECT_EQ(result.status_code, 204) << path << result.text;
+        EXPECT_TRUE(result.text.empty());
+        EXPECT_EQ(result.header["Cache-Control"], "no-store");
+    };
+    expect_pass("/api/files/content", "README");
+    expect_pass("/api/files/blob", "report.pdf");
+    expect_pass("/api/documents/document", "report.docx");
+    expect_pass("/api/slides/document", "deck.pptx");
+    expect_pass("/api/files/editable", "wide.txt");
+    for (const auto* path : {"data.unknown", "wide.txt"}) {
+        const auto result = check("/api/files/content", path);
+        ASSERT_EQ(result.status_code, 415) << result.text;
+        EXPECT_EQ(json::parse(result.text)["error"], "binary");
+    }
+    EXPECT_EQ(check("/api/files/content", "missing").status_code, 404);
+    EXPECT_EQ(check("/api/files/blob", "data.unknown").status_code, 415);
+    std::filesystem::resize_file(fx.cwd_dir / "README", 6 * 1024 * 1024);
+    const auto large = check("/api/files/content", "README");
+    ASSERT_EQ(large.status_code, 415) << large.text;
+    EXPECT_EQ(json::parse(large.text)["error"], "file too large");
+    // A slide deck can exceed the generic blob limit.
+    std::filesystem::resize_file(fx.cwd_dir / "deck.pptx", 21 * 1024 * 1024);
+    EXPECT_EQ(check("/api/files/blob", "deck.pptx").status_code, 415);
+    expect_pass("/api/slides/document", "deck.pptx");
+}
+
 TEST(WebServerHttp, EditableFilesEndpointRequiresDesktopManagedDaemon) {
     WebServerFixture fx;
     write_text(fx.cwd_dir / "readme.txt", "hello\n");
@@ -9500,6 +9540,44 @@ TEST(WebServerHttp, DesktopSidebarSortPersistsAndRejectsUnknownModes) {
         EXPECT_EQ(cpr::Put(cpr::Url{url}, headers, cpr::Body{bad}).status_code, 400) << bad;
     }
     EXPECT_EQ(json::parse(cpr::Get(cpr::Url{url}).text), saved);
+    EXPECT_TRUE(acecode::read_state_flag("another_flag"));
+}
+
+// 触发场景:桌面版用户在 设置 > 快捷键 里改了快捷键,之后升级,daemon 换了端口(页面换了来源,
+// 本地存储是空的),新页面从 daemon 读回快捷键。
+// 期望:未保存时返回 null;保存后原样读回(含 null = 用户清空的快捷键,{} = 全部恢复默认);
+// 旧来源的本地值导入(if_absent)不覆盖已有值;不认识的动作 id 照存(以后新增的动作);
+// 结构不对的值返回 400 且不改动已保存的值;不影响 state.json 里的其它字段。
+// 回归防护:修之前快捷键只存在本地存储里,每次升级都回到默认。
+TEST(WebServerHttp, DesktopShortcutsPersistAcrossOriginsAndRejectMalformedChords) {
+    WebServerFixture fx;
+    const std::string url = fx.url("/api/ui/desktop/shortcuts");
+    const cpr::Header headers{{"Content-Type", "application/json"}};
+    const json chord = {{"code", "KeyJ"}, {"key", "J"}, {"modifiers", {{"ctrl", true}, {"meta", false}}},
+                        {"alt", true}, {"shift", false}};
+    const json saved = {{"newSession", chord}, {"search", nullptr}, {"someFutureAction", chord}};
+    acecode::write_state_flag("another_flag", true);
+    EXPECT_EQ(cpr::Get(cpr::Url{url}).text, "null");
+    auto put = cpr::Put(cpr::Url{url}, headers, cpr::Body{saved.dump()});
+    ASSERT_EQ(put.status_code, 200) << put.text;
+    EXPECT_EQ(json::parse(put.text), saved);
+    auto import = cpr::Put(cpr::Url{url + "?if_absent=1"}, headers, cpr::Body{R"({})"});
+    ASSERT_EQ(import.status_code, 200);
+    EXPECT_EQ(json::parse(import.text), saved);
+    auto without_key = chord;
+    without_key.erase("key");
+    auto meta_text = chord;
+    meta_text["modifiers"]["meta"] = "no";
+    for (const std::string bad : {json{{"newSession", without_key}}.dump(),
+                                  json{{"newSession", meta_text}}.dump(),
+                                  json{{"newSession", "Ctrl+J"}}.dump(),
+                                  json{{"", chord}}.dump(), std::string("[]"), std::string("not json")}) {
+        EXPECT_EQ(cpr::Put(cpr::Url{url}, headers, cpr::Body{bad}).status_code, 400) << bad;
+    }
+    EXPECT_EQ(json::parse(cpr::Get(cpr::Url{url}).text), saved);
+    auto reset = cpr::Put(cpr::Url{url}, headers, cpr::Body{R"({})"});
+    ASSERT_EQ(reset.status_code, 200) << reset.text;
+    EXPECT_EQ(json::parse(cpr::Get(cpr::Url{url}).text), json::object());
     EXPECT_TRUE(acecode::read_state_flag("another_flag"));
 }
 
@@ -13902,6 +13980,73 @@ TEST(WebServerHttp, ModelListRefreshShowsProfilesRecreatedFromSettings) {
     EXPECT_FALSE(after.failed);
     EXPECT_EQ(after.reply, "reply from new-model-b");
     EXPECT_EQ(upstream.requests_with_key("sk-new-b"), 1u);
+}
+
+// 触发场景:「新会话沿用上次选择的模型」(web_ui.new_session_last_model)默认开着。用户在会话 A
+// 里把模型从默认的 first 换成 second,然后回首页(GET /api/config/default-model),再按 Alt+N
+// (POST /api/sessions 不带模型名)。之后在设置里关掉开关;最后再打开,但上次选的模型已被删除。
+// 期望:开着时首页拿到 last_selected_model=second,Alt+N 建出的会话也用 second,默认模型不变;
+// 关掉后首页不带这个字段,Alt+N 建出的会话回到默认模型 first(与加开关前一样);
+// 上次选的模型被删掉后,即使开着也退回默认模型,不会建出一个用不存在模型的会话。
+TEST(WebServerHttp, NewSessionFollowsLastSelectedModelOnlyWhileEnabled) {
+    WebServerFixture fx;
+    install_models_and_write_config(
+        fx, {key_check_profile("first", "http://127.0.0.1:9/v1", "sk-first", "first-model"),
+             key_check_profile("second", "http://127.0.0.1:9/v1", "sk-second", "second-model")},
+        "first");
+    const cpr::Header headers{{"Content-Type", "application/json"}};
+    const auto home = [&] {
+        auto r = cpr::Get(cpr::Url{fx.url("/api/config/default-model")}, cpr::Timeout{5000});
+        EXPECT_EQ(r.status_code, 200) << r.text;
+        return json::parse(r.text);
+    };
+    const auto alt_n_model = [&] {
+        auto created = cpr::Post(cpr::Url{fx.url("/api/sessions")}, headers, cpr::Body{"{}"},
+                                 cpr::Timeout{5000});
+        EXPECT_EQ(created.status_code, 201) << created.text;
+        const auto sid = json::parse(created.text).value("session_id", std::string{});
+        auto model = cpr::Get(cpr::Url{fx.url("/api/sessions/" + sid + "/model")}, cpr::Timeout{5000});
+        EXPECT_EQ(model.status_code, 200) << model.text;
+        return json::parse(model.text).value("name", std::string{});
+    };
+
+    EXPECT_FALSE(home().contains("last_selected_model")) << "还没选过模型";
+    EXPECT_EQ(alt_n_model(), "first");
+
+    const std::string sid = create_session_with_model(fx, "first");
+    ASSERT_FALSE(sid.empty());
+    auto switched = cpr::Post(cpr::Url{fx.url("/api/sessions/" + sid + "/model")}, headers,
+                              cpr::Body{R"({"name":"second"})"}, cpr::Timeout{5000});
+    ASSERT_EQ(switched.status_code, 200) << switched.text;
+    EXPECT_EQ(home().value("last_selected_model", std::string{}), "second");
+    EXPECT_EQ(home().value("name", std::string{}), "first") << "默认模型不跟着变";
+    EXPECT_EQ(alt_n_model(), "second");
+
+    const auto prefs = cpr::Url{fx.url("/api/config/ui-preferences")};
+    EXPECT_EQ(json::parse(cpr::Get(prefs).text)["new_session_last_model"], true);
+    EXPECT_EQ(cpr::Put(prefs, headers, cpr::Body{R"({"new_session_last_model":"off"})"}).status_code, 400);
+    auto off = cpr::Put(prefs, headers, cpr::Body{R"({"new_session_last_model":false})"});
+    ASSERT_EQ(off.status_code, 200) << off.text;
+    EXPECT_EQ(json::parse(off.text)["new_session_last_model"], false);
+    EXPECT_FALSE(home().contains("last_selected_model"));
+    EXPECT_EQ(alt_n_model(), "first");
+
+    ASSERT_EQ(cpr::Put(prefs, headers, cpr::Body{R"({"new_session_last_model":true})"}).status_code, 200);
+    EXPECT_EQ(alt_n_model(), "second");
+    auto removed = cpr::Delete(cpr::Url{fx.url("/api/models/second")}, cpr::Timeout{5000});
+    ASSERT_EQ(removed.status_code, 200) << removed.text;
+    EXPECT_FALSE(home().contains("last_selected_model"));
+    EXPECT_EQ(alt_n_model(), "first");
+
+    // 首页选了登录账号的模型时前端单独记一次:不认识的名字拒收,不写进 state.json。
+    EXPECT_EQ(cpr::Put(cpr::Url{fx.url("/api/config/last-selected-model")}, headers,
+                       cpr::Body{R"({"name":"missing"})"}, cpr::Timeout{5000}).status_code, 404);
+    EXPECT_EQ(cpr::Put(cpr::Url{fx.url("/api/config/last-selected-model")}, headers,
+                       cpr::Body{R"({"name":""})"}, cpr::Timeout{5000}).status_code, 400);
+    auto remembered = cpr::Put(cpr::Url{fx.url("/api/config/last-selected-model")}, headers,
+                               cpr::Body{R"({"name":"first"})"}, cpr::Timeout{5000});
+    EXPECT_EQ(remembered.status_code, 200) << remembered.text;
+    EXPECT_EQ(home().value("last_selected_model", std::string{}), "first");
 }
 
 TEST(WebServerHttp, PostModelsTestAuthenticatesAndDoesNotSaveDraft) {

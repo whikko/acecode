@@ -12,7 +12,7 @@ if(CMAKE_HOST_WIN32 AND DEFINED CMAKE_TOOLCHAIN_FILE AND CMAKE_TOOLCHAIN_FILE MA
     set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "Vcpkg target triplet" FORCE)
 endif()
 
-project(acecode VERSION 1.0.58 LANGUAGES C CXX)
+project(acecode VERSION 1.0.60 LANGUAGES C CXX)
 
 # vcpkg 静态 triplet 对应静态运行库(MT/MTd),各目标一律引用这个变量,不要再写死。
 set(ACECODE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -229,6 +229,36 @@ target_include_directories(acecode_include_roots INTERFACE ${ACECODE_INCLUDE_ROO
 configure_file(cmake/acecode_tui_input_trace_config.hpp.in
     "${CMAKE_BINARY_DIR}/generated/acecode_tui_input_trace_config.hpp" @ONLY)
 
+# Deepin/UOS packages (GLIBC 2.28 baseline) do not ship the helper, so building
+# it there would only advertise a component that is never installed.
+if(ACECODE_DEEPIN)
+    set(_acecode_computer_use_linux_default OFF)
+else()
+    set(_acecode_computer_use_linux_default ON)
+endif()
+option(ACECODE_COMPUTER_USE_LINUX
+    "Build the Linux Computer Use helper when its X11 development packages are available."
+    ${_acecode_computer_use_linux_default})
+set(ACECODE_COMPUTER_USE_LINUX_AVAILABLE OFF)
+if(ACECODE_COMPUTER_USE_LINUX AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING
+   AND CMAKE_SYSTEM_PROCESSOR STREQUAL CMAKE_HOST_SYSTEM_PROCESSOR)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(ACECODE_X11_COMPUTER_USE QUIET IMPORTED_TARGET
+            x11 xtst xfixes xcomposite xext xrandr)
+        pkg_check_modules(ACECODE_ATSPI QUIET IMPORTED_TARGET atspi-2 gobject-2.0)
+        pkg_check_modules(ACECODE_DBUS QUIET IMPORTED_TARGET dbus-1)
+        # wl_proxy_marshal_flags() first appeared in libwayland 1.20.
+        pkg_check_modules(ACECODE_WAYLAND_CLIENT QUIET IMPORTED_TARGET wayland-client>=1.20)
+        if(TARGET PkgConfig::ACECODE_X11_COMPUTER_USE)
+            set(ACECODE_COMPUTER_USE_LINUX_AVAILABLE ON)
+        endif()
+    endif()
+    if(NOT ACECODE_COMPUTER_USE_LINUX_AVAILABLE)
+        message(STATUS "Computer Use Linux helper disabled: install libx11, libxtst, libxfixes, libxcomposite, libxext, libxrandr development packages.")
+    endif()
+endif()
+
 include(${CMAKE_SOURCE_DIR}/cmake/acecode_layer_libraries.cmake)
 include(${CMAKE_SOURCE_DIR}/cmake/acecode_installer.cmake)
 
@@ -267,6 +297,30 @@ elseif(APPLE)
     target_link_options(acecode-computer-use PRIVATE -mmacosx-version-min=14.0)
     target_link_libraries(acecode-computer-use PRIVATE acecode_computer_use_native)
     install(TARGETS acecode-computer-use RUNTIME DESTINATION . COMPONENT computer_use_runtime)
+elseif(ACECODE_COMPUTER_USE_LINUX_AVAILABLE)
+    add_library(acecode_computer_use_native STATIC
+        ${ACECODE_COMPUTER_USE_LINUX_SOURCES})
+    target_link_libraries(acecode_computer_use_native PUBLIC acecode_base_core)
+    target_include_directories(acecode_computer_use_native PUBLIC ${CMAKE_SOURCE_DIR}/src/adapters)
+    target_link_libraries(acecode_computer_use_native PRIVATE
+        nlohmann_json::nlohmann_json PkgConfig::ACECODE_X11_COMPUTER_USE)
+    if(TARGET PkgConfig::ACECODE_ATSPI)
+        target_compile_definitions(acecode_computer_use_native PRIVATE ACECODE_HAS_ATSPI=1)
+        target_link_libraries(acecode_computer_use_native PRIVATE PkgConfig::ACECODE_ATSPI)
+    endif()
+    if(TARGET PkgConfig::ACECODE_DBUS)
+        target_compile_definitions(acecode_computer_use_native PRIVATE ACECODE_HAS_DBUS=1)
+        target_link_libraries(acecode_computer_use_native PRIVATE PkgConfig::ACECODE_DBUS)
+    endif()
+    if(TARGET PkgConfig::ACECODE_WAYLAND_CLIENT AND TARGET PkgConfig::ACECODE_DBUS)
+        target_compile_definitions(acecode_computer_use_native PRIVATE ACECODE_HAS_KWIN_WAYLAND=1)
+        target_link_libraries(acecode_computer_use_native PRIVATE PkgConfig::ACECODE_WAYLAND_CLIENT)
+    endif()
+    add_executable(acecode-computer-use ${ACECODE_COMPUTER_USE_LINUX_MAIN_SOURCE})
+    target_link_libraries(acecode-computer-use PRIVATE
+        acecode_computer_use_native PkgConfig::ACECODE_X11_COMPUTER_USE)
+    install(TARGETS acecode-computer-use RUNTIME DESTINATION . COMPONENT computer_use_runtime)
+    target_compile_definitions(acecode_adapters PRIVATE ACECODE_HAS_COMPUTER_USE_LINUX=1)
 endif()
 
 if(APPLE)
@@ -292,7 +346,7 @@ add_executable(acecode
     ${ACECODE_WINDOWS_RESOURCES}
 )
 target_link_libraries(acecode PRIVATE acecode_cli)
-if(WIN32 OR APPLE)
+if(TARGET acecode-computer-use)
     add_dependencies(acecode acecode-computer-use)
 endif()
 if(APPLE)

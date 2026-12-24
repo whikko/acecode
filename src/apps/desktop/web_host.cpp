@@ -2047,9 +2047,7 @@ struct WebHost::Impl {
         if (native_window.ok() && native_window.value() &&
             startup_mode == StartupWindowMode::OffscreenUntilReady) {
             auto* widget = GTK_WIDGET(native_window.value());
-            // Keep WebKit mapped so startup animation frames can complete.
-            // Hide it visually before DTK synchronizes the GTK event queue.
-            gtk_widget_set_opacity(widget, 0.0);
+            conceal_linux_startup_window(widget);
             gtk_window_set_accept_focus(GTK_WINDOW(widget), FALSE);
             gtk_window_set_focus_on_map(GTK_WINDOW(widget), FALSE);
         }

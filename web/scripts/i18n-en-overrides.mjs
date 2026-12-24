@@ -2706,6 +2706,13 @@ export const ENGLISH_SOURCE_OVERRIDES = Object.freeze({
   "暂时无法确认系统授权，请完成授权后刷新状态；必要时重新启动 ACECode": "Unable to confirm system permissions. Grant access and refresh, or restart ACECode if needed.",
   "系统授权已就绪，开启上方开关后即可使用电脑操控": "System permissions are ready. Turn on the switch above to use Computer Use.",
   "请在系统设置中允许本次 ACECode 启动所对应的应用，完成后返回并刷新授权状态": "Allow the application shown by macOS for this ACECode launch, then return and refresh permissions.",
+  "当前平台或构建不支持电脑操控": "Computer Use is not supported on this platform or build",
+  "当前 Linux 构建未包含电脑操控组件": "This Linux build does not include the Computer Use component",
+  "当前 Wayland 桌面不支持电脑操控，请改用 X11 会话或 KDE Plasma": "Computer Use does not support this Wayland desktop. Use an X11 session or KDE Plasma",
+  "无法连接桌面，请确认当前处于图形会话": "Could not connect to the desktop. Make sure you are in a graphical session",
+  "当前 X11 桌面缺少 XTest 扩展，无法发送输入": "This X11 desktop is missing the XTest extension and cannot send input",
+  "桌面会话尚未就绪": "The desktop session is not ready",
+  "刷新状态": "Refresh status",
   "computer use experimental windows macos accessibility screen recording desktop mouse keyboard screenshot pointer cursor style theme color ace plain 指针 样式 主题色": "computer use experimental windows macos accessibility screen recording desktop mouse keyboard screenshot pointer cursor style theme color ace plain",
   // 设置 > 个性化 > 记忆(openspec unify-memory-system,components/MemorySettings.jsx)。
   "记忆": "Memory",

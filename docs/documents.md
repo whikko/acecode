@@ -32,6 +32,8 @@
 | 公式计算(60e75a41) | 19,161,126 | 9,527,487 | +422,729(同上;这一组 +49,689) | 3,453,650(+41,384) |
 | 去掉文件批注,加浮动条、「让 AI 改」和拖边线(2026-12-23) | 19,131,185 | 9,527,488 | +392,789(同上;这一行的 acecode.exe 已经嵌入新网页,不用再加网页那一列) | 3,455,645(+43,379) |
 | Word 分页、行高、页眉页脚(2026-12-23) | 未量 | 未变 | 只改了网页 | 比上一次提交 +8,242(js / css / html 用 gzip 9 级) |
+| Word 整体缩放、图片共用(2026-12-24) | 未量 | 未变 | 只改了网页 | 比上一次提交 +1,092(同上) |
+| Word 重画只换变了的段落、先显示前几页(2026-12-24) | 未量 | 未变 | 只改了网页 | 比上一次提交 +2,549(同上) |
 
 合计 +392,789 字节,离上限还有 131,499。量网页用 `web/dist` 重新构建后的文件。
 
@@ -147,13 +149,25 @@ Word 里选中文字、Excel 里拖选几格,旁边出现和幻灯片同一套�
 - **自动更新**:看得见的时候每两秒问一次 `/api/documents/revision`,变了就换成新内容,滚动位置、缩放、工作表和选中的单元格不变。新内容先在页面外画好再整块换上;别的程序正写到一半时读不出来,旧内容留着,同一份内容连续三次读不了才报损坏。
 - **有输入了还没保存的内容时不自动更新**,只显示「文件在别处改过」(`DocumentStore.drafting`)。正在写批注、单元格里打了字时都先等着;只是打开输入框、还没改,照样更新。
 - **分页写法在画之前统一**([wordPages.js](../web/src/lib/documents/wordPages.js)):预览库只认段落里直接放着的第一个分页符,段前分页(直接设的、从上级样式继承的、表格第一格里的)、一段里的第二个分页符、修订里插入的都会漏掉,后面的内容接着上一页画;「连续」的分节反而被拆成两页。整理成「上一段末尾一个分页符」再交给它,页数和每段在第几页与真 Word 对过。升级 docx-preview 后跑 `wordPages.test.js` 和 `test-document-preview.mjs` 第 7 节。
-- **自然排满的内容按页断开**([wordFlow.js](../web/src/lib/documents/wordFlow.js),用户 2026-12-23 要求):放进页面以后量出每一块、每一行在哪里,在该换页的地方撑开一段空白,后面垫一张张白纸。段落和表格**不切成两半**,仍是原来那一个元素,选中、批注、就地改字才不受影响。规则照 Word:一段两边至少各留两行,「与下段同页」「段中不分页」,标题行在下一页重复,高的一行单元格从中间断开。换内容和缩放以后从头再算一遍(280 页约 0.3 秒)。段落里撑开的那一段是个浮动元素:行尾仍是自动换行,两端对齐不受影响。
+- **自然排满的内容按页断开**([wordFlow.js](../web/src/lib/documents/wordFlow.js),用户 2026-12-23 要求):放进页面以后量出每一块、每一行在哪里,在该换页的地方撑开一段空白,后面垫一张张白纸。段落和表格**不切成两半**,仍是原来那一个元素,选中、批注、就地改字才不受影响。规则照 Word:一段两边至少各留两行,「与下段同页」「段中不分页」,标题行在下一页重复,高的一行单元格从中间断开。换内容以后从头再算一遍(280 页约 0.3 秒);缩放不影响断页。段落里撑开的那一段是个浮动元素:行尾仍是自动换行,两端对齐不受影响。
   - 每张纸的页眉页脚和页码在 [wordRunning.js](../web/src/lib/documents/wordRunning.js):没写页眉页脚的节沿用上一节的,页码按实际页数填(库写的是文件里存着的旧数字)。
   - 做不到的:脚注都排在最后一张;分栏的内容、比一页还高的图片不断开,那一页跟着变高;文本框和浮动图片照库的画法,位置可能与 Word 不同,前面的内容因此会差几行。
 - **行高照 Word 算**([wordLines.js](../web/src/lib/documents/wordLines.js)):库把「单倍」当成字号的一倍,比 Word 挤三成,也就没法断准。规则是拿真 Word 量的:西文字体用字体自己的行高;中文字体是上下伸部乘 1.3;指定的中文字体没装时 Word 换成微软雅黑,是 1.716。有文档网格时取「倍数 × 网格」和「放得下字的整数格」里大的;表格里只有设置了 `adjustLineHeightInTable` 才对齐网格。「相同样式的段落间不加间距」也在这里补。
 - 没写样式的段落在画之前写上「正文」样式名(`nameDefaultStyle`):库不这么认,改过正文字体的文档(脚本生成的基本都是)会按文档默认字体画。
 - **改行高、断页或升级 docx-preview 后与真 Word 对照**:`tests/scripts/word_pages.py` 记下真 Word 的页数和每段页码,`web/scripts/compare-word-pages.mjs` 比对。2026-12-23 用 72 份比过:66 份页数一致,2,128 段里 1,998 段在同一页,其余只差一页。再跑 `web/scripts/test-word-pages.mjs`(真浏览器)。
-- **窗口或面板改了大小,停下来 0.3 秒后按新的大小调整一次缩放**(用户 2026-12-23 要求,拖动过程中不重画)。自己放大缩小过的按同样的比例变,还停在原来看着的地方。
+- **缩放是把排好的页面整体放大缩小**([useWordZoom.js](../web/src/components/documents/useWordZoom.js)、[wordZoom.js](../web/src/lib/documents/wordZoom.js)):页面一直按原大排版,换一次比例不重新排版,每行的字、断页都不变。**不要**改回 CSS `zoom`:每滚一格整篇重排(30 页 60 毫秒,100 页 300 毫秒),而且比例一变每行放得下的字就不同,断页跟着变。
+  - Ctrl+滚轮以鼠标指针为中心,菜单以画面中间为中心。滚轮一格一成,触控板双指缩放按幅度来。范围与 Word 相同,10% 到 500%。
+  - **Chromium 里放在 `svg` 的 `foreignObject` 里变换,别的浏览器内核用普通元素**(`WORD_STAGE`)。普通元素带比例的变换会让字丢掉 ClearType,100% 缩放的屏幕上发虚;WebKit 画不对 `foreignObject` 里定了位的内容,而 macOS 本来就没有 ClearType。事件监听挂在它们里面的 `div` 上:SVG 元素有了焦点事件的监听就会自己抢焦点,按键到不了编辑器。
+  - 页面放不下时从最左边开始,左半边才滚动得到;放得下就居中。横竖页混排的按最宽的一页适配。比纸还宽的表格画到纸边为止。
+  - 没写纸张大小、页边距的文件按 Word 的默认值补上(`completeSections`)。
+- **窗口或面板改了大小,停下来 0.3 秒后按新的大小调整一次缩放**(用户 2026-12-23 要求,拖动过程中不调整),还停在原来看着的地方。没自己缩放过的仍是一整张纸放得下;自己缩放过的只跟着宽度按比例变,看得见多宽的一截不变,所以原来没伸到窗口外面的,变窄以后也不会。
+- **重画时只换变了的段落**([wordPatch.js](../web/src/lib/documents/wordPatch.js)):改一段字也照文件把整篇重画一份,但先在页面外画好,与正显示着的逐块比,一样的留在原处,只把不一样的换进去;表格细到行。浏览器只给换进去的几块算样式和排版,100 页重画一次从 280~630 毫秒的卡顿降到 90 毫秒左右,30 页的没有卡顿。
+  - 「一样」比的是刚画好时的样子(`prints`),段落编号不算。用户打过字、修改时先改过样子的块由 `MutationObserver` 记下,一定换新的;自己动页面(断页、摆页眉、换图片)要包在 `withoutWatching` 里,不然那一块会被当成用户动过。
+  - 挨着改动的前后各一块也换:「相同样式的段落间不加间距」要看邻居是谁。样式表、页眉页脚、脚注或分页符变了就整份换。
+  - **断一次页和再断一次必须一样**:重新断页之前把页眉页脚换回库画的那一份(`restoreRunning`),断页是按它的高度算的。
+- **打开长文档先显示前几页**([wordFill.js](../web/src/lib/documents/wordFill.js)):先放开头 150 段并断页,其余的每次接上十来毫秒的量,全部接上以后整篇再断一次页。没接完时后面的不露出来,页脚里「共几页」空着;这期间照样能滚动、打字;分段、合并要给后面的段落重排编号,先马上接完(`content.complete`)。只用在第一次打开;切走再回来的、换成新内容的一次放完。
+- **图片不挡着文字**([wordImages.js](../web/src/lib/documents/wordImages.js)):占多大地方文件里写着,先空着,文字显示以后一张一张解压换上;页眉页脚里的要先有,它们会被每一页复制走。预览库每画一处就解压一次、占一个 blob 地址,从不释放,所以同一张图共用一份,重画时没变的接着用,换掉的内容由 `DocumentStore` 的 `release` 释放。往内容里加别的要释放的东西也走这里。
+- 旧式的形状(VML)由库在下一帧量大小,那时往往还没放进页面,量出来是 0;放进去以后再量一次(`sizeShapes`)。
 - 预览库会画出原文里没有的字(脚注序号)。后台给的副本在这些地方插了标记,数字数时跳过,批注的位置才对得上。
 - 打开着的文件存在组件之外([openDocuments.js](../web/src/lib/openDocuments.js),幻灯片也用它),切走页签十分钟内回来不重读,停在原处。
 - **Word 的段落编号只有后台一份**。后台给的是每段开头带编号书签的副本,预览库把书签画成带 id 的 span,页面照着记到段落上,自己不数。**不要**改成在页面上按先后数:文本框、页眉、脚注里也有段落,数着数着就错开。副本同时去掉表格里的内容控件外壳,预览库不认,里面的字会整格不见。
@@ -164,7 +178,7 @@ Word 里选中文字、Excel 里拖选几格,旁边出现和幻灯片同一套�
 ## 测试
 
 - 单测:`tests/documents/`、`tests/tool/documents_tool_test.cpp`、`tests/ooxml/`。样例 `tests/fixtures/documents/` 由本机 Word、Excel 生成,已去掉个人信息。
-- 预览:`pnpm test` 里的 `documents.test.js`;真浏览器 `web/scripts/test-document-preview.mjs`(批注 → 发送 → AI 修改 → 预览更新)和 `test-panel-window.mjs`;浮动条和不写文字的批注是 `test-document-float.mjs`,改单元格是 `test-sheet-editing.mjs`,撤销和拖边线是 `test-sheet-lines.mjs`,改段落是 `test-word-editing.mjs`(改存盘、重画、右键菜单后也要跑)。改段落编号或升级 docx-preview 后跑 `web/scripts/check-word-paragraphs.mjs <文件夹>`,逐段比对画出来的文字和后台的清单,并数出有多少段能就地改。
+- 预览:`pnpm test` 里的 `documents.test.js`、`wordZoom.test.js`、`wordPatch.test.js`、`wordImages.test.js`;真浏览器 `web/scripts/test-document-preview.mjs`(批注 → 发送 → AI 修改 → 预览更新)和 `test-panel-window.mjs`;浮动条和不写文字的批注是 `test-document-float.mjs`,改单元格是 `test-sheet-editing.mjs`,撤销和拖边线是 `test-sheet-lines.mjs`,改段落是 `test-word-editing.mjs`(改存盘、重画、右键菜单后也要跑),分页和缩放是 `test-word-pages.mjs`,重画和从头打开的逐字比是 `test-word-redraw.mjs`。改了断页、重画、分段接上,再用 `compare-word-redraw.mjs` 拿一批真实文件核对(几十份几秒钟):2026-12-24 用 66 份、252 次修改比过,全部逐字相同,其中 237 次只换了变了的段落。改了 Word 预览的画法,后两套再各跑一遍:`ACE_USER_AGENT` 写一个不含 Chrome 的(macOS 上的画法),`ACE_SCALE=1.5`(系统缩放 150%)。改段落编号或升级 docx-preview 后跑 `web/scripts/check-word-paragraphs.mjs <文件夹>`,逐段比对画出来的文字和后台的清单,并数出有多少段能就地改。
 - **改这一块要用真 Word 和 Excel 打开存出的文件**,自己读得回来不算数。`ACE_DOCUMENTS_OUT=<目录>` 让单测把每个结果文件连同我们读到的内容留下,`ACE_DOCUMENTS_SAMPLES=<目录>` 用一批文件跑 `DocumentsWordSamples`、`DocumentsSheetSamples`。比对脚本 `tests/scripts/office_compare.py <目录> word|excel` 逐格、逐段核对公式和文字,坏文件会报打不开。单元格的格式用 `tests/scripts/office_looks.py` 与 Excel 逐格比对(先用 `ACE_DOCUMENTS_VIEWS=<目录>` 让 `DocumentsSheetViewSamples` 写出预览内容)。
 - **改公式计算**:在 `tests/scripts/office_formulas.txt` 里加公式,用 `office_formulas.py` 让 Excel 算好存进 `formulas.xlsx`,单测 `DocumentsFormulaResults.MatchExcel` 逐条比。行首的 `?` 表示有意留给 Excel,没标的必须算出来。同一组的 `MatchStoredResultsInSampleWorkbooks` 用 `ACE_DOCUMENTS_SAMPLES=<目录>` 比一批工作簿里存着的结果,并列出算不了的是哪些函数。
 

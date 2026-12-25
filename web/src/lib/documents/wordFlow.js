@@ -3,12 +3,14 @@
 // 预览库只在分页符处换页,两个分页符之间的内容画成一张长页。这里量出每一块、每一行画在哪里,在该换页的地方撑开一段空白,
 // 再在后面垫上一张张白纸。段落和表格仍是原来那一个元素,没有被切成两半:选中、批注、就地改字都不受影响。
 //
-// - 先全部读完再写,只引起一次重排。缩放或内容变了就从头再来一遍。
+// - 先全部读完再写,只引起一次重排。内容变了就从头再来一遍;放大缩小是整体变换(useWordZoom.js),断页的位置不变。
 // - 规则照 Word:一段至少留两行在一页上;「与下段同页」「段中不分页」;标题行在下一页重复;一行单元格太高时从中间断开。
 // - 比一页还高又断不开的(大图、分栏),那一页跟着变高。
 import { PARAGRAPH_ATTRIBUTE } from './wordParagraphs.js';
 import { setLines } from './wordLines.js';
-import { placeRunning } from './wordRunning.js';
+import { fillWord, holdBack, takeBack } from './wordFill.js';
+import { canPatch, patchWord, watchWord, withoutWatching } from './wordPatch.js';
+import { placeRunning, restoreRunning } from './wordRunning.js';
 
 export const KEEP_NEXT = 'ace-word-keep-next';
 export const KEEP_LINES = 'ace-word-keep-lines';
@@ -130,7 +132,7 @@ class Flow {
       if (from === first && opened) from = index;
       const { element: moved, rect: { top } } = items[from];
       const previous = items.slice(0, from).findLast((item) => item.rect.height);
-      const before = (previous ? previous.rect.bottom : top - px(getComputedStyle(moved).marginTop) * this.scale) + this.shift;
+      const before = (previous ? previous.rect.bottom : top - px(getComputedStyle(moved).marginTop)) + this.shift;
       this.turn(top);
       this.writes.push({ kind: 'block', element: moved, space: top + this.shift - before });
       index = from - 1;
@@ -266,28 +268,31 @@ function clear(host) {
     page.style.minHeight = page.dataset.wordFlow;
     page.removeAttribute('data-word-flow');
   }
+  for (const page of host.querySelectorAll(PAGE)) {
+    page.style.maxHeight = '';
+    restoreRunning(page);
+  }
 }
 
 function measure(page) {
   const box = page.getBoundingClientRect();
-  const scale = box.width / px(page.style.width);
   const articles = [...page.querySelectorAll(':scope > article')];
-  if (!Number.isFinite(scale) || !scale || !articles.length || !page.style.minHeight) return null;
-  const height = px(page.style.minHeight) * scale;
+  if (!articles.length || !page.style.minHeight) return null;
+  const height = px(page.style.minHeight);
   if (box.height <= height + TOLERANCE) return null;
   const footer = page.querySelector(':scope > footer');
   const contents = [...page.children].filter((element) => element.localName !== 'header' && element !== footer && !element.hasAttribute(ADDED));
   const top = articles[0].getBoundingClientRect().top - box.top;
   const below = box.bottom - contents.at(-1).getBoundingClientRect().bottom;
   const room = height - top - below;
-  if (room < MIN_ROOM * scale) return null;
-  const flow = new Flow({ top, height, room, between: SPACE_BETWEEN * scale });
-  Object.assign(flow, { origin: box.top, left: box.left, scale });
+  if (room < MIN_ROOM) return null;
+  const flow = new Flow({ top, height, room, between: SPACE_BETWEEN });
+  Object.assign(flow, { origin: box.top, left: box.left });
   for (const element of contents) {
     const single = element.localName !== 'article' || Number(getComputedStyle(element).columnCount) > 1;
     flow.run(single ? [{ element, rect: flow.rectOf(element) }] : flow.itemsOf(element));
   }
-  return flow.sheets.length > 1 || flow.sheets[0].height > height + TOLERANCE ? { page, flow, scale } : null;
+  return flow.sheets.length > 1 || flow.sheets[0].height > height + TOLERANCE ? { page, flow } : null;
 }
 
 const markAdded = (element) => {
@@ -302,8 +307,9 @@ const added = (name, className, style = {}) => {
   return element;
 };
 
-function write({ page, flow, scale }) {
-  const size = (value) => `${value / scale}px`;
+const size = (value) => `${value}px`;
+
+function write({ page, flow }) {
   const { backgroundColor } = page.style; // 文档自己的底色画在纸上,不画在两张纸之间
   // 从后往前:同一段文字里靠前的位置不受影响。
   for (const { kind, element, at, space, heads, spanning } of flow.writes.reverse()) {
@@ -341,30 +347,97 @@ function write({ page, flow, scale }) {
   page.append(...flow.strips.flatMap(({ top, bottom, paper, next, left, width, shaded }) => {
     const background = `linear-gradient(${white} ${size(paper - top)}, ${GAP_COLOR} 0 ${size(next - top)}, ${white} 0)`;
     const strip = (from, wide) => added('i', 'ace-word-strip', { top: size(top), height: size(bottom - top), left: size(from), width: size(wide), background });
-    const edge = LINE_COVER * scale;
-    return shaded ? [strip(left, width)] : [strip(left - edge, edge * 2), strip(left + width - edge, edge * 2)];
+    return shaded ? [strip(left, width)] : [strip(left - LINE_COVER, LINE_COVER * 2), strip(left + width - LINE_COVER, LINE_COVER * 2)];
   }), ...flow.strips.map(({ top, bottom, left, width, line }) => (
     added('i', 'ace-word-strip', { top: size(top), height: size(bottom - top), left: size(left), width: size(width), borderTop: line, borderBottom: line }))));
 }
 
-// 内容已经放进页面以后调用;缩放变了再调用一次。返回 false 表示现在量不出大小(面板没展开)。
-export function layoutWord(content) {
-  const { host, marks } = content;
-  if (!host.querySelector(PAGE)?.getBoundingClientRect().width) return false;
-  if (!content.lined) {
-    setLines(host, marks ?? new Map());
-    content.lined = true;
+// 把 content 放进 holder 并断页。shown 是里面正显示着的同一个文件的旧内容,没变的段落接着用。
+// 第一次打开长文档时先放前几页,其余的随后接上,接完以后调用 onFilled。
+export function placeWord(holder, content, shown, onFilled) {
+  if (shown?.host.parentNode === holder && canPatch(shown, content)) {
+    withoutWatching(shown, () => {
+      clear(shown.host);
+      patchWord(shown, content);
+    });
+  } else if (holder.firstChild !== content.host) {
+    if (content.rest) content.fresh?.push(...takeBack(content)); // 上次没接完就切走了
+    else if (!shown && !content.lined) content.rest = holdBack(content);
+    if (shown) shown.rest = null;
+    holder.replaceChildren(content.host);
   }
+  const ready = layoutWord(content);
+  if (content.rest) {
+    fillWord(content, (count) => withoutWatching(content, () => addBlocks(content, count)), () => {
+      if (content.host.isConnected && layoutWord(content)) onFilled();
+    });
+  }
+  return ready;
+}
+
+function addBlocks(content, count) {
+  const { host, marks } = content;
+  const blocks = takeBack(content, count);
+  if (!content.lined) return; // 面板还没展开,展开时整篇一起排
+  if (host.checkVisibility()) {
+    setLines(blocks, marks);
+    sizeShapes(blocks);
+    host.getBoundingClientRect(); // 现在就排好版,才知道这一段用了多久
+  } else content.fresh.push(...blocks);
+}
+
+// 内容已经放进页面以后调用。返回 false 表示现在量不出大小(面板没展开)。
+export function layoutWord(content) {
+  if (!content.host.querySelector(PAGE)?.getBoundingClientRect().width) return false;
+  withoutWatching(content, () => arrange(content));
+  watchWord(content);
+  return true;
+}
+
+// 旧式的形状和文本框:库在下一帧才量大小,那时多半还没放进页面,量出来是 0。
+const UNSIZED = 'svg:not([width]), svg[width="0"][height="0"]';
+function sizeShapes(blocks) {
+  const shapes = blocks.flatMap((block) => [...block.querySelectorAll(UNSIZED)]).filter(({ firstElementChild: shape }) => shape?.getBBox);
+  for (const shape of shapes) for (const name of ['width', 'height']) shape.removeAttribute(name);
+  const boxes = shapes.map(({ firstElementChild }) => firstElementChild.getBBox());
+  shapes.forEach((shape, index) => {
+    const { x, y, width, height } = boxes[index];
+    shape.setAttribute('width', String(Math.ceil(x + width)));
+    shape.setAttribute('height', String(Math.ceil(y + height)));
+  });
+}
+
+// 备用的页眉页脚也定行高,换上去以后与原来那份一样高,再断一次页结果才相同。它们不在页面上,借一页放一下。
+function lineRunning({ host, running, marks }) {
+  const spare = running.flatMap(Object.values).flatMap(Object.values).filter(Boolean);
+  if (!spare.length) return;
+  const page = host.querySelector(PAGE).cloneNode(false);
+  page.append(...spare);
+  host.querySelector(PAGE).after(page);
+  setLines(spare, marks);
+  page.remove();
+}
+
+function arrange(content) {
+  const { host, marks, fresh = [host] } = content; // fresh 是还没定过行高的几块
+  const holder = host.closest('.ace-word-holder')?.style; // 放大缩小的那一层(useWordZoom.js)
+  const transform = holder?.transform;
+  if (holder) holder.transform = 'none'; // 按原大量,断页的位置与正看着的缩放无关
+  if (!content.lined) lineRunning(content);
+  if (fresh.length) {
+    setLines(fresh, marks);
+    sizeShapes(fresh);
+  }
+  Object.assign(content, { fresh: [], lined: true });
   clear(host);
   const plans = [...host.querySelectorAll(PAGE)].map((page) => measure(page) ?? { page });
   plans.filter(({ flow }) => flow).forEach(write);
   if (content.running?.length) {
-    const scale = plans.find((plan) => plan.scale)?.scale ?? 1;
-    placeRunning(plans.map(({ page, flow }) => ({ page, sheets: flow?.sheets ?? [{ top: 0, height: page.getBoundingClientRect().height }], covered: !!flow?.strips.length })), content, {
-      markAdded, size: (value) => `${value / scale}px`,
-    });
+    placeRunning(plans.map(({ page, flow }) => ({ page, sheets: flow?.sheets ?? [{ top: 0, height: page.getBoundingClientRect().height }], covered: !!flow?.strips.length })), content, { markAdded, size });
   }
-  return true;
+  // 还没接完的那几页:接上去的先不露出来。
+  for (const [article] of content.rest ?? []) article.parentElement.style.maxHeight = article.parentElement.style.minHeight;
+  if (holder) holder.transform = transform;
 }
 
 // 选中的几行字各自的位置,不算换页撑开的那一段。

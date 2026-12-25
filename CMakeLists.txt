@@ -25,6 +25,8 @@ include(${CMAKE_SOURCE_DIR}/cmake/acecode_source_guards.cmake)
 
 option(ACECODE_TUI_INPUT_TRACE "Enable verbose TUI input event trace logging." OFF)
 option(ACECODE_DEEPIN "Build the dedicated UOS/Deepin Linux variant." OFF)
+# ACECODE_MACOS12_LOCAL_COMPAT
+option(ACECODE_MACOS12_COMPAT "Local build for macOS 12 with SDK 13.1: skip macOS 14 helpers" OFF)
 if(ACECODE_DEEPIN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "ACECODE_DEEPIN is supported only on Linux targets")
 endif()
@@ -40,6 +42,10 @@ acecode_set_source_define("${ACECODE_UPGRADE_MANIFEST_SOURCE}"
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# ACECODE_MACOS12_LOCAL_COMPAT
+if(ACECODE_MACOS12_COMPAT)
+    add_compile_definitions(ACECODE_MACOS12_COMPAT=1)
+endif()
 
 # MinGW uses COFF's small section table by default. Large generated or test
 # translation units need the GNU assembler equivalent of MSVC's /bigobj.
@@ -279,7 +285,8 @@ if(WIN32)
     add_executable(acecode-computer-use ${ACECODE_COMPUTER_USE_MAIN_SOURCE})
     target_link_libraries(acecode-computer-use PRIVATE acecode_computer_use_native)
     install(TARGETS acecode-computer-use RUNTIME DESTINATION . COMPONENT computer_use_runtime)
-elseif(APPLE)
+elseif(APPLE AND NOT ACECODE_MACOS12_COMPAT)
+    # ACECODE_MACOS12_LOCAL_COMPAT (computer-use helper needs macOS 14 SDK)
     enable_language(OBJCXX)
     add_library(acecode_computer_use_native STATIC
         ${ACECODE_COMPUTER_USE_MAC_SOURCES})
@@ -323,7 +330,8 @@ elseif(ACECODE_COMPUTER_USE_LINUX_AVAILABLE)
     target_compile_definitions(acecode_adapters PRIVATE ACECODE_HAS_COMPUTER_USE_LINUX=1)
 endif()
 
-if(APPLE)
+if(APPLE AND NOT ACECODE_MACOS12_COMPAT)
+    # ACECODE_MACOS12_LOCAL_COMPAT (ios-sim helper needs macOS 14 SDK)
     # iOS Simulator helper. It is a macOS-only payload: other platforms never
     # build or package it.
     add_library(acecode_ios_sim_native STATIC ${ACECODE_IOS_SIM_NATIVE_SOURCES})
@@ -341,15 +349,28 @@ if(APPLE)
     install(TARGETS acecode-ios-sim RUNTIME DESTINATION . COMPONENT ios_simulator_runtime)
 endif()
 
+# ACECODE_MACOS12_LOCAL_COMPAT_INACTIVE
+if(APPLE AND ACECODE_MACOS12_COMPAT)
+    list(APPEND ACECODE_INACTIVE_SOURCES
+        ${ACECODE_COMPUTER_USE_MAIN_SOURCE}
+        ${ACECODE_COMPUTER_USE_MAC_MAIN_SOURCE}
+        ${ACECODE_COMPUTER_USE_MAC_SOURCES}
+        ${ACECODE_IOS_SIM_NATIVE_SOURCES}
+        ${ACECODE_IOS_SIM_HELPER_SOURCES}
+        ${ACECODE_IOS_SIMULATOR_VIEW_MAC_SOURCE})
+endif()
+
 add_executable(acecode
     ${ACECODE_MAIN_SOURCE}
     ${ACECODE_WINDOWS_RESOURCES}
 )
 target_link_libraries(acecode PRIVATE acecode_cli)
-if(TARGET acecode-computer-use)
+if(TARGET acecode-computer-use AND NOT ACECODE_MACOS12_COMPAT)
+    # ACECODE_MACOS12_LOCAL_COMPAT
     add_dependencies(acecode acecode-computer-use)
 endif()
-if(APPLE)
+if(APPLE AND NOT ACECODE_MACOS12_COMPAT)
+    # ACECODE_MACOS12_LOCAL_COMPAT
     add_dependencies(acecode acecode-ios-sim)
 endif()
 
@@ -389,7 +410,8 @@ endif()
 # desktop shell 子目标(opt-in,默认 OFF)。include 后只有当 ACECODE_BUILD_DESKTOP=ON
 # 才会真添加 acecode-desktop 这个 target,否则文件本身做无操作 return。
 include(${CMAKE_SOURCE_DIR}/cmake/acecode_desktop.cmake)
-if((WIN32 OR APPLE) AND TARGET acecode-desktop)
+if((WIN32 OR APPLE) AND TARGET acecode-desktop AND NOT ACECODE_MACOS12_COMPAT)
+    # ACECODE_MACOS12_LOCAL_COMPAT_INACTIVE
     add_dependencies(acecode-desktop acecode-computer-use)
 endif()
 

@@ -88,6 +88,15 @@ if(APPLE)
     # translation units in this target.
     set(ACECODE_DESKTOP_PET_SOURCE ${ACECODE_DESKTOP_PET_MAC_SOURCE})
     set(ACECODE_IOS_SIMULATOR_VIEW_SOURCE ${ACECODE_IOS_SIMULATOR_VIEW_MAC_SOURCE})
+    # ACECODE_MACOS12_LOCAL_COMPAT
+    # The native zero-copy simulator view imports the CoreSimulator helper
+    # headers (sim_core.h / sim_framebuffer.h), which this machine cannot build:
+    # the helper is gated out above as a macOS 14 target. Keep the platform
+    # neutral view instead, so the Desktop shell still reports the panel as
+    # unsupported and the web side keeps its JPEG stream.
+    if(ACECODE_MACOS12_COMPAT)
+        set(ACECODE_IOS_SIMULATOR_VIEW_SOURCE ${CMAKE_SOURCE_DIR}/src/apps/desktop/ios_simulator_view.cpp)
+    endif()
     set_source_files_properties(${ACECODE_DESKTOP_PET_MAC_SOURCE} ${ACECODE_IOS_SIMULATOR_VIEW_MAC_SOURCE}
         ${ACECODE_DESKTOP_PANEL_WINDOW_MAC_SOURCE}
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
@@ -137,7 +146,8 @@ target_link_libraries(acecode-desktop PRIVATE
     nlohmann_json::nlohmann_json
 )
 
-if(APPLE)
+if(APPLE AND NOT ACECODE_MACOS12_COMPAT)
+    # ACECODE_MACOS12_LOCAL_COMPAT (the ios-sim helper target is not built)
     # Zero-copy simulator screen: shares the helper's CoreSimulator access.
     target_link_libraries(acecode-desktop PRIVATE acecode_ios_sim_native
         "-framework QuartzCore" "-framework IOSurface")
@@ -345,22 +355,25 @@ if(APPLE)
         MACOSX_BUNDLE_COPYRIGHT "ACECode contributors"
     )
     add_executable(acecode-macos-cli-launcher ${ACECODE_MACOS_CLI_LAUNCHER_SOURCE})
-    add_dependencies(acecode-desktop acecode acecode-computer-use acecode-ios-sim acecode-macos-cli-launcher)
-    set_property(TARGET acecode-desktop APPEND PROPERTY
-        LINK_DEPENDS $<TARGET_FILE:acecode> $<TARGET_FILE:acecode-computer-use>
-            $<TARGET_FILE:acecode-ios-sim> $<TARGET_FILE:acecode-macos-cli-launcher>)
+    # ACECODE_MACOS12_LOCAL_COMPAT
+    if(ACECODE_MACOS12_COMPAT)
+        add_dependencies(acecode-desktop acecode acecode-macos-cli-launcher)
+        set_property(TARGET acecode-desktop APPEND PROPERTY
+            LINK_DEPENDS $<TARGET_FILE:acecode> $<TARGET_FILE:acecode-macos-cli-launcher>)
+    else()
+        add_dependencies(acecode-desktop acecode acecode-computer-use acecode-ios-sim acecode-macos-cli-launcher)
+        set_property(TARGET acecode-desktop APPEND PROPERTY
+            LINK_DEPENDS $<TARGET_FILE:acecode> $<TARGET_FILE:acecode-computer-use>
+                $<TARGET_FILE:acecode-ios-sim> $<TARGET_FILE:acecode-macos-cli-launcher>)
+    endif()
     add_custom_command(TARGET acecode-desktop POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E rm -f
             $<TARGET_FILE_DIR:acecode-desktop>/acecode-desktop
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:acecode>
             $<TARGET_FILE_DIR:acecode-desktop>/acecode-daemon
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            $<TARGET_FILE:acecode-computer-use>
-            $<TARGET_FILE_DIR:acecode-desktop>/acecode-computer-use
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            $<TARGET_FILE:acecode-ios-sim>
-            $<TARGET_FILE_DIR:acecode-desktop>/acecode-ios-sim
+        # ACECODE_MACOS12_LOCAL_COMPAT: helper binaries are not built in compat mode
+        COMMAND ${CMAKE_COMMAND} -E true
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:acecode-macos-cli-launcher>
             $<TARGET_FILE_DIR:acecode-desktop>/acecode-cli

@@ -452,7 +452,10 @@ json workspace_plugin_settings_report(const std::string& data_dir, const std::st
     const auto state = read_plugin_store(data_dir);
     std::set<std::string> missing;
     for (const auto* layer : {&workspace.project, &workspace.local}) {
-        for (const auto& [name, enabled] : *layer) {
+        // ACECODE_MACOS12_LOCAL_COMPAT (C++17 structured bindings cannot be captured by a lambda)
+        for (const auto& entry : *layer) {
+            const auto& name = entry.first;
+            const bool enabled = entry.second;
             if (!enabled) continue;
             const bool installed = std::any_of(state.plugins.begin(), state.plugins.end(),
                 [&name](const InstalledPlugin& p) { return p.name == name; });

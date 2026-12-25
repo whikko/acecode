@@ -132,15 +132,22 @@ def patch_cmakelists(text: str) -> str:
     text = text.replace(anchor2, guard2, 1)
 
     # 3) Guard the add_dependencies on the skipped targets.
-    dep_cu = "if(WIN32 OR APPLE)\n    add_dependencies(acecode acecode-computer-use)\nendif()"
+    # Upstream v1.0.59 (Linux Computer Use) wrapped this in `if(TARGET ...)`,
+    # which is already safe in compat mode, but guard it explicitly too so the
+    # patch stays self-describing and independent of target creation order.
+    dep_cu = "if(TARGET acecode-computer-use)\n    add_dependencies(acecode acecode-computer-use)\nendif()"
     dep_cu_guard = (
-        "if((WIN32 OR APPLE) AND NOT ACECODE_MACOS12_COMPAT)\n"
+        "if(TARGET acecode-computer-use AND NOT ACECODE_MACOS12_COMPAT)\n"
         "    # " + MARKER + "\n"
         "    add_dependencies(acecode acecode-computer-use)\nendif()"
     )
-    if dep_cu not in text:
+    dep_cu_legacy = "if(WIN32 OR APPLE)\n    add_dependencies(acecode acecode-computer-use)\nendif()"
+    if dep_cu in text:
+        text = text.replace(dep_cu, dep_cu_guard, 1)
+    elif dep_cu_legacy in text:
+        text = text.replace(dep_cu_legacy, dep_cu_guard, 1)
+    else:
         raise RuntimeError("CMakeLists.txt: computer-use dependency anchor not found")
-    text = text.replace(dep_cu, dep_cu_guard, 1)
 
     dep_ios = "if(APPLE)\n    add_dependencies(acecode acecode-ios-sim)\nendif()"
     dep_ios_guard = (

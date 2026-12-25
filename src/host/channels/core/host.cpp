@@ -93,8 +93,10 @@ void ChannelHost::sync_platforms() {
             std::lock_guard<std::mutex> lock(slots_mu_);
             for (auto& [name, slot] : slots_) {
                 if (!slot.spec) continue;
+                // ACECODE_MACOS12_LOCAL_COMPAT: C++17 forbids capturing a structured binding.
+                const PlatformSpec* slot_spec = slot.spec;
                 const auto kept = std::find_if(desired.begin(), desired.end(),
-                                               [&slot](const auto& item) { return item.second == slot.spec; });
+                                               [slot_spec](const auto& item) { return item.second == slot_spec; });
                 if (kept != desired.end()) continue;
                 stopping.emplace_back(slot.runtime.get(), name);  // 被移除,或清单换了(下面再启动)
                 slot.spec = nullptr;
@@ -115,13 +117,19 @@ void ChannelHost::sync_platforms() {
     }
     if (!started || (stopping.empty() && starting.empty())) return;
     for (const auto& [runtime, name] : stopping) {
+        const std::string platform_name = name;
         const bool replaced = std::any_of(starting.begin(), starting.end(),
-                                          [&name](const auto& item) { return item.second == name; });
+                                          [&platform_name](const auto& item) {
+                                              return item.second == platform_name;
+                                          });
         if (!replaced) LOG_INFO("[channels] platform removed: " + name);
     }
     for (const auto& [runtime, name] : starting) {
+        const std::string platform_name = name;
         const bool replaced = std::any_of(stopping.begin(), stopping.end(),
-                                          [&name](const auto& item) { return item.second == name; });
+                                          [&platform_name](const auto& item) {
+                                              return item.second == platform_name;
+                                          });
         LOG_INFO(std::string("[channels] platform ") + (replaced ? "restarted with a new manifest: " : "added: ") +
                  name);
     }

@@ -592,11 +592,16 @@ struct AgentBrowserHost::Impl final
           state_handler(std::move(handler)),
           dispatch_handler(std::move(dispatcher)) {
         host_state.supported = false;
+#if defined(ACECODE_MACOS12_COMPAT)
+        // ACECODE_MACOS12_LOCAL_COMPAT: Agent Browser disabled on macOS 12
+        host_state.error = "Agent Browser requires macOS 14 or newer";
+#else
         if (@available(macOS 14.0, *)) {
             host_state.supported = parent_window != nullptr;
         } else {
             host_state.error = "Agent Browser requires macOS 14 or newer";
         }
+#endif
     }
 
     ~Impl() override {
@@ -763,7 +768,12 @@ struct AgentBrowserHost::Impl final
             fail("Agent Browser macOS profile identifier is invalid");
             return;
         }
+#if defined(ACECODE_MACOS12_COMPAT) || __MAC_OS_X_VERSION_MAX_ALLOWED < 140000
+        // ACECODE_MACOS12_LOCAL_COMPAT: fall back to the shared persistent store
+        data_store = [[WKWebsiteDataStore defaultDataStore] retain];
+#else
         data_store = [[WKWebsiteDataStore dataStoreForIdentifier:identifier] retain];
+#endif
         automation_world = [[WKContentWorld worldWithName:
             ns_string(kAutomationWorldName)] retain];
         if (!data_store || !automation_world) {
@@ -809,11 +819,15 @@ struct AgentBrowserHost::Impl final
             if (found != session_stores.end()) return found->second;
             NSUUID* identifier = session_store_identifier(key.session_id);
             WKWebsiteDataStore* store = nil;
+#if !defined(ACECODE_MACOS12_COMPAT) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
             if (@available(macOS 14.0, *)) {
                 if (identifier) {
                     store = [[WKWebsiteDataStore dataStoreForIdentifier:identifier] retain];
                 }
             }
+#else
+            (void)identifier;
+#endif
             if (!store) {
                 LOG_WARN("[agent-browser][macos] cannot open session cookie store " +
                          key.session_id + "; using the shared store");
@@ -853,6 +867,9 @@ struct AgentBrowserHost::Impl final
             done(false, "session cookie store identifier is invalid");
             return;
         }
+#if defined(ACECODE_MACOS12_COMPAT) || __MAC_OS_X_VERSION_MAX_ALLOWED < 140000
+        // ACECODE_MACOS12_LOCAL_COMPAT: no per-session store to remove
+#else
         if (@available(macOS 14.0, *)) {
             [WKWebsiteDataStore removeDataStoreForIdentifier:identifier
                                            completionHandler:^(NSError* error) {
@@ -864,6 +881,7 @@ struct AgentBrowserHost::Impl final
             }];
             return;
         }
+#endif
         done(false, "removing cookie stores requires macOS 14");
     }
 
